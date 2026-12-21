@@ -220,7 +220,9 @@ class BaseCircuit:
         tx_p, tx_q, der_p, der_q = [], [], np.zeros((n, len(pv_idx))), np.zeros((n, len(pv_idx)))
         fixed_pq = np.zeros((2, len(self.fixed_load_list), n))
         asset_max = np.zeros(len(self.assets))
-        vuf_max = np.full(len(self.phase_buses), np.nan)
+        # (steps, buses), not reduced over steps here -- matching hosting.simulate's vuf_pct, so
+        # summarise() can average it over a window before judging phase balance (steady-state VUF)
+        vuf_steps = np.full((n, len(self.phase_buses)), np.nan)
         pvs = circuit.PVSystems
         converged = True
         for step in range(n):
@@ -230,7 +232,7 @@ class BaseCircuit:
             if len(self.assets):
                 np.maximum(asset_max, extract.asset_loading(engine, self.asset_positions), out=asset_max)
             if self.phase_buses:
-                vuf_max = np.fmax(vuf_max, ts.phase_unbalance_from_volts(circuit.AllBusVolts, self.phase_index))
+                vuf_steps[step] = ts.phase_unbalance_from_volts(circuit.AllBusVolts, self.phase_index)
             p, q, _, _ = _transformer_flow(engine, self.transformer)
             tx_p.append(p)
             tx_q.append(q)
@@ -256,7 +258,7 @@ class BaseCircuit:
                "der_P": der_p, "der_Q": der_q, "der_available_P": available,
                "asset_pct_max": asset_max, "assets": self.assets}
         if self.phase_buses:
-            sim["vuf_pct"] = vuf_max[None, :]        # already reduced over the day; see hosting.phase_balance_summary
+            sim["vuf_pct"] = vuf_steps
             sim["vuf_buses"] = self.phase_buses
             sim["vuf_limits_pct"] = self.phase_limits
         return sim

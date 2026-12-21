@@ -347,22 +347,34 @@ def energy_summary(sim):
             "losses_kwh": losses}
 
 
-def summarise(sim, limits, customer_phases=None):
+def summarise(sim, limits, customer_phases=None, steady_state_average_minutes=None):
     """One results row: the scenario's tags + the key numbers of the simulation (see the module
     docstring for the columns). With 'customer_phases' the row also gives the highest voltage on
-    each phase and their spread."""
-    bad = noncompliant_customers(sim["V"], sim["loads"], limits)
+    each phase and their spread. 'steady_state_average_minutes' (e.g. 10, the BC Hydro ES55 / ANSI
+    C84.1 "steady state" convention): customer voltage and phase balance (VUF) are judged on a
+    rolling average of this many minutes instead of the instantaneous per-step reading (window_average
+    -- a no-op while the scenario's step is already this long or longer, e.g. today's 30-minute
+    profiles). Transformer, line and regulator loading (asset_summary) always use the instantaneous
+    (one-time) peak: a single over-limit step is enough to flag them, averaging would hide it."""
+    steady_v = sim["V"]
+    vuf_sim = sim
+    if steady_state_average_minutes:
+        step_minutes = sim["scenario"].window.step_minutes
+        steady_v = window_average(sim["V"], step_minutes, steady_state_average_minutes)
+        if "vuf_pct" in sim:   # vuf_pct is (steps, buses): average over axis 0, not window_average's last axis
+            vuf_sim = {**sim, "vuf_pct": window_average(sim["vuf_pct"].T, step_minutes, steady_state_average_minutes).T}
+    bad = noncompliant_customers(steady_v, sim["loads"], limits)
     s_total, s_phase = transformer_apparent_power(sim["tx_P"], sim["tx_Q"])
     available, delivered, curtailed, curtailed_pct, reactive = pv_energy(sim)
     tags = {k: v for k, v in sim["scenario"].tags.items() if not isinstance(v, (dict, list))}
     customer_phases = getattr(sim["scenario"], "customer_phases", None) or customer_phases
-    phases = phase_voltage_maxima(sim, customer_phases) if customer_phases else {}
+    phases = phase_voltage_maxima({**sim, "V": steady_v}, customer_phases) if customer_phases else {}
     assets = asset_summary(sim)
-    phase_balance = phase_balance_summary(sim)
+    phase_balance = phase_balance_summary(vuf_sim)
     utilisation = 100 * s_total.max() / sim["transformer_kva"]
     return {**tags, "n_noncompliant_customers": len(set(bad["under"]) | set(bad["over"])),
             "n_overvoltage_customers": len(bad["over"]), "n_undervoltage_customers": len(bad["under"]),
-            "v_min_pu": sim["V"].min(), "v_max_pu": sim["V"].max(), **phases,
+            "v_min_pu": steady_v.min(), "v_max_pu": steady_v.max(), **phases,
             "transformer_peak_kva": s_total.max(), "transformer_utilisation_pct": utilisation,
             "transformer_overloaded": bool(utilisation > 100),
             "transformer_phase_utilisation_pct": 100 * s_phase.max() / (sim["transformer_kva"] / s_phase.shape[1]),
@@ -374,7 +386,7 @@ def summarise(sim, limits, customer_phases=None):
 # --- Many scenarios ----------------------------------------------------------------------------------
 def run_study(engine, setup, scenarios, results_file=None, simulations_folder=None, keep_simulations=False,
               reuse_circuit=False, verbose=False, on_simulation=None, n_scenarios=None, progress_every=None,
-              base_circuit=None):
+              base_circuit=None, steady_state_average_minutes=None):
     """Simulate every scenario (a list or any iterable, e.g. scenario.iter_plan_scenarios). Returns
     (DataFrame with one row per scenario, list of simulations or None).
     results_file: CSV to append each row to as it is done, or a function row -> CSV path (e.g. one
@@ -384,14 +396,16 @@ def run_study(engine, setup, scenarios, results_file=None, simulations_folder=No
     keeping them). verbose: one line per run; progress_every=n: a progress line with the time left
     every n runs (n_scenarios = total, for an iterable without a length). base_circuit: a
     basecircuit.BaseCircuit to run the scenarios on (built once, switched per scenario, all
-    assets monitored) instead of rebuilding the circuit for every scenario."""
+    assets monitored) instead of rebuilding the circuit for every scenario. steady_state_average_minutes:
+    passed to summarise() -- judges voltage and phase balance on a rolling average instead of the
+    instantaneous reading; None (default) keeps today's instantaneous behaviour."""
     rows = []
     sims = [] if keep_simulations else None
     total = n_scenarios if n_scenarios is not None else (len(scenarios) if hasattr(scenarios, "__len__") else None)
     started = time.perf_counter()
     for i, scenario in enumerate(scenarios):
         sim = base_circuit.simulate(scenario) if base_circuit else simulate(engine, setup, scenario, reuse_circuit)
-        row = {"run": i, **summarise(sim, setup.limits, setup.customer_phases)}
+        row = {"run": i, **summarise(sim, setup.limits, setup.customer_phases, steady_state_average_minutes)}
         rows.append(row)
         if results_file:
             res.append_row(results_file(row) if callable(results_file) else results_file, row)
@@ -410,7 +424,7 @@ def run_study(engine, setup, scenarios, results_file=None, simulations_folder=No
         elif progress_every and ((i + 1) % progress_every == 0 or i + 1 == total):
             elapsed = time.perf_counter() - started
             left = f", about {format_duration(elapsed / (i + 1) * (total - i - 1))} left" if total else ""
-            print(f"  {i + 1}/{total or '?'} daily runs done in {format_duration(elapsed)}{left}", flush=True)
+            print(f"  {i + 1}/{total or '?'} runs done in {format_duration(elapsed)}{left}", flush=True)
     return res.to_table(rows), sims
 
 

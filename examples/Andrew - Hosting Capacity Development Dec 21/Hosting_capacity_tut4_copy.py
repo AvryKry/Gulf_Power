@@ -1,11 +1,19 @@
 # Tutorial 4 (Monte Carlo PV hosting capacity on any network), built with dss_toolkit
 # (src/dss_toolkit). Combines Team Nando Tutorial 4 (MV-LV network, build once, many randomized
-# runs, all assets checked) with the Tutorial 3 study (ranked PV days, four PV modes with IEEE 1547
-# inverter control, day-case pass share, hosting capacity).
+# runs, all assets checked) with the Tutorial 3 study (four PV modes with IEEE 1547 inverter
+# control, week-case pass share, hosting capacity), simulated as one continuous week.
 #
 # The hosting capacity check covers exactly four things: steady-state voltage, line current limits,
 # transformer/regulator loading and phase balance (voltage unbalance factor, VUF). PV curtailment and
 # PV active/reactive power are not part of the check and are not reported.
+#
+# Line current, transformer and regulator loading are judged on a one-time basis: any single step
+# above the rating flags that asset as overloaded (asset_summary() already works this way -- a day
+# or week-long peak, not an average, is what a thermal/current limit cares about). Steady-state
+# voltage and phase balance (VUF) are different: both are judged on a rolling average over
+# STEADY_STATE_AVERAGE_MINUTES (section 5; the BC Hydro ES55 / ANSI C84.1 "steady state" convention),
+# not the instantaneous per-step reading -- a no-op while the data's own step length (STEP_MINUTES)
+# is already that long or longer, as it is today (30-minute profiles).
 #
 # Any network: change DATA_FOLDER and MASTER_FILE_NAME (section 1). Run tut_4a_network_plot.py first
 # on new network data to check it compiles and looks right.
@@ -14,19 +22,19 @@
 #   1. Compiles the network once and reads it: source, head (substation) transformer, every other
 #      transformer, MV and LV lines with a rating, loads and their phases, loads with a fixed shape
 #      (e.g. commercial loads, kept as they are), and where each single-phase customer's phase is set.
-#   2. Ranks the 365 days of PV data by daily peak (rank 0 = highest peak = worst case) and simulates
-#      every RANK_INTERVAL-th day (plus the best day).
-#   3. Runs each day in 1-4 PV modes: no PV, PV, PV + volt-watt, PV + volt-var.
+#   2. Finds the day with the highest daily PV peak (worst case) and simulates its whole calendar
+#      week (WEEK_LENGTH_DAYS, section 5) as one continuous window -- not individual ranked days.
+#   3. Runs that week in 1-4 PV modes: no PV, PV, PV + volt-watt, PV + volt-var.
 #   4. Repeats every penetration over N_RUNS_PER_PENETRATION randomized runs, redrawing the random
 #      items chosen in section 3 for every run. PV is added constructively: within a run, a customer
 #      with PV at 20 % keeps it (and its rating) at 40 %.
-#   5. Counts every day of every run as one day-case. A day-case's violation score = non-compliant
-#      customers + TRANSFORMER_OVERLOAD_WEIGHT per overloaded transformer (head and regulators
-#      included) + LINE_OVERLOAD_WEIGHT per overloaded line + PHASE_BALANCE_WEIGHT per three-phase
-#      bus over its VUF limit (VUF_LIMIT_PCT, or VUF_LIMIT_FAR_PCT beyond VUF_FAR_DISTANCE_KM from
-#      the source). It passes when the score is within VIOLATION_THRESHOLD. With a sweep, the
-#      hosting capacity of each PV mode is the highest penetration (and every lower one) where at
-#      least PASS_SHARE_THRESHOLD_PCT % of day-cases pass.
+#   5. Counts every run of every penetration and PV mode as one week-case. A week-case's violation
+#      score = non-compliant customers + TRANSFORMER_OVERLOAD_WEIGHT per overloaded transformer (head
+#      and regulators included) + LINE_OVERLOAD_WEIGHT per overloaded line + PHASE_BALANCE_WEIGHT per
+#      three-phase bus over its VUF limit (VUF_LIMIT_PCT, or VUF_LIMIT_FAR_PCT beyond
+#      VUF_FAR_DISTANCE_KM from the source). It passes when the score is within VIOLATION_THRESHOLD.
+#      With a sweep, the hosting capacity of each PV mode is the highest penetration (and every lower
+#      one) where at least PASS_SHARE_THRESHOLD_PCT % of week-cases pass.
 #
 # Every random choice has its own named seed; with all seeds fixed, a study is repeated exactly.
 # Settings are grouped in the order a user would choose them (see the Tut 4 decision tree).
@@ -88,7 +96,6 @@ SWEEP_PENETRATIONS_PCT = (0, 20, 40, 60, 80, 100)            # "sweep": every % 
 N_RUNS_PER_PENETRATION = 10                                  # randomized runs per penetration (1 to 1000)
 REDRAW_PV_PLACEMENT = True                                   # draw again for every run? (False = same for all runs)
 REDRAW_PV_RATING = True
-REDRAW_LOAD_DAY = False                                      # only used when the load day is not matched (section 6)
 REDRAW_LOAD_PROFILE = True
 REDRAW_POWER_FACTOR = True
 REDRAW_PHASE_CONNECTION = True                               # only used with RANDOMIZE_PHASE_CONNECTION (section 7)
@@ -110,22 +117,24 @@ VOLT_VAR_CURVE = sc.InverterControl(
     output_pu=(0.44, 0.44, 0.00, 0.00, -0.44, -0.44),        # Q1 = +44 % (inject), Q4 = -44 % (absorb), pu of kVA
     source="IEEE 1547-2018 Table 8, Category B default")
 
-# ---- 5. PV days (fewer days = shorter run) -------------------------------------------------
-RANK_INTERVAL = 100                                          # simulate ranks 0, 100, 200, 300 (0 = highest peak)
-INCLUDE_BEST_DAY = True                                      # also simulate the last rank (lowest peak)
+# ---- 5. Simulation window: one continuous week, the week of the worst (highest-peak) PV day ---
+STEP_MINUTES = 30                                            # must match the profile data's own resolution (30 min
+                                                              # today); point this and the two profile files at finer
+                                                              # data (e.g. 10-minute profiles) when it is available --
+                                                              # nothing else below needs to change
+WEEK_LENGTH_DAYS = 7                                         # one continuous simulation window, this many days
+STEADY_STATE_AVERAGE_MINUTES = 10                            # steady-state voltage and phase balance (VUF) are judged
+                                                              # on a rolling average over this many minutes; no effect
+                                                              # while STEP_MINUTES is already this long or longer
 
-# ---- 6. Load day: matched to the PV day, or a random day -----------------------------------
-USE_MATCHED_LOAD_DAY = True                                  # True: load day = PV day (LOAD_DAY_SEED unused)
-LOAD_DAY_SEED = 1                                            # False: random load day for each PV day
-
-# ---- 7. Customers (loads without a fixed shape) ----------------------------------------------
+# ---- 6. Customers (loads without a fixed shape) ----------------------------------------------
 LOAD_PROFILE_SEED = 1                                        # which profile each customer gets
 POWER_FACTOR_SEED = 1                                        # power factor per customer and step -> kvar
 POWER_FACTOR_RANGE = (0.90, 0.98)
 RANDOMIZE_PHASE_CONNECTION = False                           # True: single-phase customers get a random phase
 PHASE_CONNECTION_SEED = 1                                    # (PV follows its customer's phase)
 
-# ---- 8. Pass / fail and hosting capacity ----------------------------------------------------
+# ---- 7. Pass / fail and hosting capacity ----------------------------------------------------
 VIOLATION_THRESHOLD = 10                                     # largest violation score a day-case may have and pass
 VIOLATION_THRESHOLD_UNIT = "pct_of_customers"                # "customers" or "pct_of_customers"
 TRANSFORMER_OVERLOAD_WEIGHT = 5                              # each overloaded transformer counts as this many violations
@@ -136,7 +145,7 @@ VUF_LIMIT_FAR_PCT = 3.0                                      # ... relaxed to th
 VUF_FAR_DISTANCE_KM = 20.0
 PASS_SHARE_THRESHOLD_PCT = 90                                # % of day-cases that must pass at the hosting capacity
 
-# ---- 9. Outputs: any of the groups below (tables and settings.json are always saved) ----------
+# ---- 8. Outputs: any of the groups below (tables and settings.json are always saved) ----------
 OUTPUTS = ("study_figures", "penetration_figures", "box_plots", "network_map_html")
 RESULTS_FOLDER = "results/tut4"                              # from the repo root; then <network>/<run type>/
 
@@ -175,6 +184,15 @@ load_profiles_kw = ts.read_profile_file(profile_folder / LOAD_PROFILE_FILE_NAME)
 pv_profiles_pu = ts.read_profile_file(profile_folder / PV_PROFILE_FILE_NAME)
 network_name = info.circuit_name.lower()
 
+# One continuous week: the calendar week (aligned to day 0 of the profile data) containing the
+# worst (highest-peak) PV day, clamped so it never runs past the data.
+steps_per_day = 24 * 60 // STEP_MINUTES
+n_profile_days = pv_profiles_pu.shape[0]
+worst_day = sc.rank_pv_days(pv_profiles_pu)[0]
+week_start = min(worst_day // WEEK_LENGTH_DAYS, n_profile_days // WEEK_LENGTH_DAYS - 1) * WEEK_LENGTH_DAYS
+window = sc.TimeWindow.days(week_start, WEEK_LENGTH_DAYS, steps_per_day=steps_per_day, step_minutes=STEP_MINUTES)
+pv_profile = ts.profiles_in_window(pv_profiles_pu, window)   # the week's PV shape, shared by every scenario
+
 # =============================================================================================
 # 2. Study plan (every selection above) and results folders
 # =============================================================================================
@@ -185,12 +203,12 @@ plan = sc.StudyPlan(
     penetration_run=PENETRATION_RUN,
     penetrations_pct=SWEEP_PENETRATIONS_PCT if PENETRATION_RUN == "sweep" else (SINGLE_PENETRATION_PCT,),
     n_runs_per_penetration=N_RUNS_PER_PENETRATION,
-    redraw_pv_placement=REDRAW_PV_PLACEMENT, redraw_pv_rating=REDRAW_PV_RATING, redraw_load_day=REDRAW_LOAD_DAY,
+    redraw_pv_placement=REDRAW_PV_PLACEMENT, redraw_pv_rating=REDRAW_PV_RATING,
     redraw_load_profile=REDRAW_LOAD_PROFILE, redraw_power_factor=REDRAW_POWER_FACTOR,
     redraw_phase_connection=REDRAW_PHASE_CONNECTION, intra_penetration_seed=INTRA_PENETRATION_SEED,
     pv_modes=PV_MODES, inverter_controls={"volt_watt": VOLT_WATT_CURVE, "volt_var": VOLT_VAR_CURVE},
-    rank_interval=RANK_INTERVAL, include_best_day=INCLUDE_BEST_DAY,
-    use_matched_load_day=USE_MATCHED_LOAD_DAY, load_day_seed=LOAD_DAY_SEED,
+    # rank_interval / include_best_day / use_matched_load_day / load_day_seed are not used: this
+    # script simulates one continuous week (section 5), not individually ranked/sampled days
     load_profile_seed=LOAD_PROFILE_SEED, power_factor_seed=POWER_FACTOR_SEED, power_factor_range=POWER_FACTOR_RANGE,
     randomize_phase_connection=RANDOMIZE_PHASE_CONNECTION, phase_connection_seed=PHASE_CONNECTION_SEED)
 for note in plan.notes():
@@ -217,7 +235,9 @@ res.save_settings({**asdict(plan), "data_folder": DATA_FOLDER, "master_file": MA
                    "line_overload_weight": LINE_OVERLOAD_WEIGHT, "phase_balance_weight": PHASE_BALANCE_WEIGHT,
                    "vuf_limit_pct": VUF_LIMIT_PCT, "vuf_limit_far_pct": VUF_LIMIT_FAR_PCT,
                    "vuf_far_distance_km": VUF_FAR_DISTANCE_KM, "n_phase_balance_buses": len(phase_limits),
-                   "pass_share_threshold_pct": PASS_SHARE_THRESHOLD_PCT,
+                   "pass_share_threshold_pct": PASS_SHARE_THRESHOLD_PCT, "step_minutes": STEP_MINUTES,
+                   "week_length_days": WEEK_LENGTH_DAYS, "steady_state_average_minutes": STEADY_STATE_AVERAGE_MINUTES,
+                   "week_start_day": week_start, "window": window.label,
                    "outputs": OUTPUTS}, run_folder / "settings.json")
 fixed_table = topo.fixed_loads_table(info)
 res.to_table(fixed_table).reindex(columns=["load", "shape", "found_by", "phase", "bus"]).to_csv(
@@ -225,9 +245,10 @@ res.to_table(fixed_table).reindex(columns=["load", "shape", "found_by", "phase",
 print(f"{len(customers)} customers get random profiles{' and may get PV' if PV_BUILD == 'random' else ''}; "
       f"{len(info.fixed_loads)} loads keep a fixed shape (fixed_loads.csv)")
 
-sampled_days = sc.plan_days(plan, pv_profiles_pu)
-worst_rank, best_rank = sampled_days[0][0], sampled_days[-1][0]
-day_names = {worst_rank: "worst_day"} if worst_rank == best_rank else {worst_rank: "worst_day", best_rank: "best_day"}
+# One pseudo-day-rank, so the figure code below (built for several ranked days) still runs unchanged
+# on this single simulated week -- it naturally collapses to the "one name" case in each place.
+sampled_days = [(0, week_start)]
+day_names = {0: "week"}
 big_network = len(info.buses) > 300                          # no bus labels on the PNG maps
 
 # =============================================================================================
@@ -235,26 +256,55 @@ big_network = len(info.buses) > 300                          # no bus labels on 
 # =============================================================================================
 pv_candidates = list(customers) + [s["customer"] for s in PV_SITES if PV_BUILD == "sites"]
 pv_candidates = list(dict.fromkeys(next((l for l in info.loads if l.lower() == c.lower()), c) for c in pv_candidates))
-base = basecircuit.BaseCircuit(engine, setup, info, pv_candidates, plan.inverter_controls)
+base = basecircuit.BaseCircuit(engine, setup, info, pv_candidates, plan.inverter_controls,
+                               n_steps=window.n_steps, step_minutes=STEP_MINUTES)
 
 
-def scenarios():
-    return sc.iter_plan_scenarios(plan, customers, load_profiles_kw, pv_profiles_pu, info.load_phases,
-                                  tap_points=info.tap_points)
+def week_scenarios():
+    """Every scenario of the plan on the one continuous week: run x PV mode x penetration. No day
+    ranking or sampling -- every run simulates the same WINDOW (demand and PV profiles sliced from
+    the same week, so they stay time-aligned)."""
+    for run_index in range(plan.n_runs_per_penetration):
+        seeds = plan.run_seeds(run_index)
+        connections, run_phases = None, info.load_phases
+        if plan.randomize_phase_connection:
+            connections, run_phases = sc.assign_phase_connections(info.tap_points, info.load_phases,
+                                                                   seeds["phase_connection"])
+        profile_index = sc.assign_load_profiles(customers, load_profiles_kw.shape[0], seeds["load_profile"])
+        demand = sc.build_demand(profile_index, load_profiles_kw, window, seeds["power_factor"], plan.power_factor_range)
+        for pv_mode in plan.pv_modes:
+            for penetration_pct in plan.penetrations_for(pv_mode):
+                fleet = [] if pv_mode == "no_pv" else sc.plan_pv_fleet(plan, customers, pv_profile, penetration_pct, run_index)
+                tags = {"circuit": plan.circuit_name, "pv_build": plan.pv_build, "pv_mode": pv_mode,
+                        "penetration_pct": penetration_pct, "random_run": run_index, "n_pv_systems": len(fleet),
+                        "pv_total_kva": sum(d.kva for d in fleet), "pv_rank": 0, "pv_day": week_start,
+                        "pv_peak_pu": float(pv_profile.max()), "load_day": week_start, "window": window.label}
+                if run_phases is not None:
+                    kva = {ph: sum(d.kva for d in fleet if run_phases.get(d.customer) == ph) for ph in "ABC"}
+                    tags.update({f"pv_kva_phase_{ph.lower()}": kva[ph] for ph in "ABC"})
+                    tags["pv_kva_phase_spread"] = max(kva.values()) - min(kva.values())
+                tags.update({
+                    "pv_placement_seed": seeds["pv_placement"] if plan.pv_build == "random" else None,
+                    "pv_rating_seed": seeds["pv_rating"] if plan.pv_build == "random" else None,
+                    "load_profile_seed": seeds["load_profile"], "power_factor_seed": seeds["power_factor"],
+                    "phase_connection_seed": seeds["phase_connection"] if plan.randomize_phase_connection else None})
+                scenario = sc.Scenario(window, demand, fleet, tags, connections=connections,
+                                       customer_phases=run_phases if plan.randomize_phase_connection else None)
+                yield scenario.with_pv_mode(pv_mode, plan.inverter_controls)
 
 
-n_daily_runs = plan.n_scenarios(len(sampled_days))
-per_day = sum(len(plan.penetrations_for(m)) for m in PV_MODES)
-expected = hosting.estimate_runtime(engine, setup, scenarios(), n_daily_runs, n_sample=min(8, per_day),
-                                    base_circuit=base, pool=per_day)
-print(f"{anon(network_name, 'circuit')}: {N_RUNS_PER_PENETRATION} runs x {len(sampled_days)} PV days x {len(PV_MODES)} PV modes"
-      f"{f' x {len(plan.penetrations_to_run)} penetrations' if plan.is_sweep else ''} = {n_daily_runs} daily power flows, "
-      f"about {hosting.format_duration(expected)} (timed on the worst PV day, so probably less)")
+per_run = sum(len(plan.penetrations_for(m)) for m in PV_MODES)
+n_runs = plan.n_runs_per_penetration * per_run
+expected = hosting.estimate_runtime(engine, setup, week_scenarios(), n_runs, n_sample=min(8, per_run),
+                                    base_circuit=base, pool=per_run)
+print(f"{anon(network_name, 'circuit')}: {N_RUNS_PER_PENETRATION} runs x 1 week ({window.label}) x {len(PV_MODES)} PV modes"
+      f"{f' x {len(plan.penetrations_to_run)} penetrations' if plan.is_sweep else ''} = {n_runs} week-long power flows, "
+      f"about {hosting.format_duration(expected)} (timed on this week, so probably less)")
 
 # =============================================================================================
-# 4. Run: every randomized run x PV day x PV mode x penetration
+# 4. Run: every randomized run x PV mode x penetration, all on the one simulated week
 # =============================================================================================
-time_series = res.TimeSeriesAverage()                        # worst- and best-day time series, averaged over runs
+time_series = res.TimeSeriesAverage()                        # the week's time series, averaged over runs
 
 
 def keep_time_series(sim, row):
@@ -263,11 +313,12 @@ def keep_time_series(sim, row):
 
 
 table, _ = hosting.run_study(
-    engine, setup, scenarios(), base_circuit=base,
+    engine, setup, week_scenarios(), base_circuit=base,
     results_file=lambda row: penetration_folder(row["penetration_pct"]) / "runs.csv",
-    on_simulation=keep_time_series, n_scenarios=n_daily_runs, progress_every=max(1, n_daily_runs // 10))
+    on_simulation=keep_time_series, n_scenarios=n_runs, progress_every=max(1, n_runs // 10),
+    steady_state_average_minutes=STEADY_STATE_AVERAGE_MINUTES)
 if not table["converged"].all():
-    print(f"WARNING: {(~table['converged']).sum()} daily runs did not converge at every step (see 'converged' in runs.csv)")
+    print(f"WARNING: {(~table['converged']).sum()} runs did not converge at every step (see 'converged' in runs.csv)")
 
 # =============================================================================================
 # 5. Pass share, averages over runs, hosting capacity
@@ -322,11 +373,11 @@ def penetration_text(penetration_pct):
 
 
 def runs_text():
-    return f"{N_RUNS_PER_PENETRATION} runs x {len(sampled_days)} days"
+    return f"{N_RUNS_PER_PENETRATION} runs x 1 week ({window.label})"
 
 
 # =============================================================================================
-# 6. Study figures (fig01-06, in the run folder)
+# 6. Study figures (fig01, fig03-06, in the run folder)
 # =============================================================================================
 if "network_map_html" in OUTPUTS:
     interactive.save_network_html(interactive.network_figure(info, coords, title=f"{network_name} network"),
@@ -334,8 +385,7 @@ if "network_map_html" in OUTPUTS:
 if "study_figures" in OUTPUTS:
     plots.save_figure(plots.plot_network_map(engine, title=f"{network_name} network",
                                              labels=False if big_network else "short"), run_folder / "fig01_network_map.png")
-    plots.save_figure(plots.plot_pv_day_ranking(pv_profiles_pu, sc.rank_pv_days(pv_profiles_pu), sampled_days),
-                      run_folder / "fig02_pv_day_ranking.png")
+    print("fig02 skipped (PV day ranking): not applicable -- one continuous week is simulated, not ranked days")
     if plan.is_sweep:
         for number, (rank, day_name) in zip((3, 4), day_names.items()):
             plots.save_figure(plots.plot_metrics_vs_x(
@@ -366,7 +416,7 @@ if "study_figures" in OUTPUTS:
             run_folder / "fig06_pass_share_by_penetration.png")
 
 # =============================================================================================
-# 7. Figures for each penetration (fig07-10, in pen_xxx folders)
+# 7. Figures for each penetration (fig07, fig09, in pen_xxx folders)
 # =============================================================================================
 if "penetration_figures" in OUTPUTS:
     best_runs = hosting.best_placement_runs(scored)
@@ -377,30 +427,25 @@ if "penetration_figures" in OUTPUTS:
         if len(best) and (penetration_pct is None or penetration_pct > 0):
             best = best.iloc[0]
             run = int(best["random_run"])
-            window = sc.TimeWindow.days(sampled_days[0][1])
-            fleet = sc.plan_pv_fleet(plan, customers, ts.profiles_in_window(pv_profiles_pu, window), penetration_pct, run)
+            fleet = sc.plan_pv_fleet(plan, customers, pv_profile, penetration_pct, run)
             phases = info.load_phases
             if RANDOMIZE_PHASE_CONNECTION and info.tap_points:
                 phases = sc.assign_phase_connections(info.tap_points, info.load_phases,
                                                      plan.run_seeds(run)["phase_connection"])[1]
             title = (f"PV placement, {label}: best of {N_RUNS_PER_PENETRATION} runs (run {run}, "
-                     f"{mode_labels[best['pv_mode']]}, violation score {best['violation_score']:g} over {len(sampled_days)} days)")
+                     f"{mode_labels[best['pv_mode']]}, violation score {best['violation_score']:g} over the week)")
             plots.save_figure(plots.plot_der_map(engine, sc.Scenario(window, {}, fleet), customer_phases=phases, title=title,
                                                  labels=False if big_network else "short"),
                               folder / "fig07_pv_placement_best_run.png")
             if "network_map_html" in OUTPUTS:
                 interactive.save_network_html(interactive.network_figure(info, coords, title, der=fleet, customer_phases=phases),
                                               folder / "pv_placement_best_run.html")
-        plots.save_figure(plots.plot_metrics_vs_x(
-            rows_at(averaged, penetration_pct), "pv_rank", METRICS, "pv_mode",
-            f"PV modes by PV day rank, {label} (mean of {N_RUNS_PER_PENETRATION} runs)", mode_labels,
-            xlabel="PV day rank (0 = highest peak)", hlines=HLINES, group_colours=mode_colours),
-            folder / "fig08_modes_by_pv_day_rank.png")
+        if penetration_pct == plan.penetrations_to_run[0]:
+            print("fig08 skipped (PV modes by PV day rank): not applicable -- a single simulated week has one rank")
         for offset, (rank, day_name) in enumerate(day_names.items()):
-            day = dict(sampled_days)[rank]
             keys = [k for k in time_series.keys() if k[2] == rank and (k[0] == penetration_pct or k[1] == "no_pv")]
             series = {k[1]: time_series.get(k) for k in sorted(keys, key=lambda k: list(PV_MODES).index(k[1]))}
-            title = f"{day_name.replace('_', ' ')} (rank {rank}, day {day}), {label}, mean of {N_RUNS_PER_PENETRATION} runs"
+            title = f"{window.label}, {label}, mean of {N_RUNS_PER_PENETRATION} runs"
             plots.save_figure(plots.plot_voltage_bands({mode_labels[m]: (s["V_mean"], s["V_min"], s["V_max"])
                                                         for m, s in series.items()},
                                                        VOLTAGE_LIMITS_PU, title=f"Customer voltages, {title}"),
@@ -429,5 +474,5 @@ if "box_plots" in OUTPUTS:
             box_rows, column, ylabel, f"{ylabel} - every day-case ({runs_text()} per box)", group_labels=mode_labels,
             group_colours=mode_colours, hline=hline), box_folder / f"{file_name}.png")
 
-print(f"\nResults ({len(table)} daily runs) and figures saved to "
+print(f"\nResults ({len(table)} runs, {window.label}) and figures saved to "
       f"{run_folder.relative_to(project_root).as_posix() if not ANONYMISE_REPORT else 'results/tut4/<network>/'}")
