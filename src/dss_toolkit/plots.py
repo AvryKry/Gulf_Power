@@ -466,19 +466,21 @@ def plot_bars(categories, values, ylabel, title, value_format="%.0f", missing_te
     return fig
 
 
-def plot_voltage_bands(panel_data, limits=None, step_minutes=30, title="", ncols=2, colour="#2a78d6"):
+def plot_voltage_bands(panel_data, limits=None, step_minutes=30, title="", ncols=2, colour="#2a78d6",
+                       band_label="range over all runs", line_label="customer mean over runs"):
     """Customer voltages averaged over randomized runs, with the range seen across all runs.
     panel_data = {panel title: (V_mean, V_min, V_max)}, each customers x steps [pu]: one thin line per
-    customer's mean, and a shaded band from the lowest to the highest customer voltage of any run."""
+    customer's mean, and a shaded band from the lowest to the highest customer voltage of any run.
+    band_label / line_label: legend texts (e.g. for a single run: lowest to highest phase)."""
     n = len(panel_data)
     nrows = int(np.ceil(n / ncols))
     fig, axes = plt.subplots(nrows, ncols, figsize=(6 * ncols, 3.4 * nrows), sharey=True, squeeze=False)
     for ax, (name, (v_mean, v_min, v_max)) in zip(axes.flat, panel_data.items()):
         steps = np.arange(np.asarray(v_mean).shape[1])
         ax.fill_between(steps, np.min(v_min, axis=0), np.max(v_max, axis=0), color=colour, alpha=0.15, lw=0,
-                        label="range over all runs")
+                        label=band_label)
         draw_time_series(ax, v_mean, step_minutes, colour=colour, alpha=0.6)
-        ax.plot([], [], color=colour, alpha=0.6, label="customer mean over runs")
+        ax.plot([], [], color=colour, alpha=0.6, label=line_label)
         if limits:
             draw_limits(ax, limits)
         ax.set_title(name); ax.set_ylabel("Customer voltage (pu)")
@@ -523,4 +525,108 @@ def plot_box_by_group(table, value_column, ylabel, title, x_column="penetration_
     ax.set_xlabel(xlabel); ax.set_ylabel(ylabel); ax.set_title(title)
     ax.legend(fontsize=8)
     fig.tight_layout()
+    return fig
+
+
+# --- Upgrade optimization (optimize.py) ----------------------------------------------------------------
+def plot_convergence(series, title="Best compliant plan found so far", ylabel="Score (lower is better)"):
+    """Best score after each evaluated plan, one line per method / run: series = {label: array}."""
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    for label, values in series.items():
+        values = np.asarray(values, dtype=float)
+        ax.plot(np.arange(1, len(values) + 1), values, lw=1.8, label=label)
+    ax.set_xlabel("Plans evaluated")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    if len(series) > 1:
+        ax.legend()
+    fig.tight_layout()
+    return fig
+
+
+def plot_plan_timeline(rows, stage_years, study_years, title="When each upgrade is built", growth_pct=None):
+    """A plan over the study years: one bar per upgrade from its build year to the end of the study
+    (rows = optimize.PlanEvaluator.plan_builds()), labelled with its cost, and the stage years as
+    dashed lines (with the demand multiplier when growth_pct is given)."""
+    rows = list(rows)
+    fig, ax = plt.subplots(figsize=(9, 1.6 + 0.55 * max(len(rows), 1)))
+    colours = {"reconductor": "#7f77dd", "transformer_upsize": "#534ab7", "transformer_tap": "#878787",
+               "voltage_regulator": "#d85a30", "capacitor": "#ba7517", "utility_pv": "#1d9e75",
+               "inverter_setting": "#2a78d6", "export_limit": "#d4537e", "bess": "#639922"}
+    for i, r in enumerate(rows):
+        y0 = r["build_year"]
+        ax.barh(i, study_years - y0, left=y0, height=0.55, color=colours.get(r["upgrade_type"], "#878787"))
+        ax.text(y0 + 0.2, i, f"{r['option_id']} @ {r['site']}  ({r['cost_cad'] / 1e3:,.{1 if r['cost_cad'] < 1e4 else 0}f} k CAD)", va="center",
+                fontsize=8.5, color="white" if study_years - y0 > 6 else "black")
+    for y in stage_years:
+        ax.axvline(y, color="#5f5e5a", ls="--", lw=0.8)
+        if growth_pct:
+            ax.text(y + 0.1, len(rows) - 0.35, f"demand x{(1 + growth_pct / 100) ** y:.2f}", fontsize=8, color="#5f5e5a")
+    if not rows:
+        ax.text(study_years / 2, 0, "No upgrade", ha="center", va="center")
+    ax.set_xlim(0, study_years)
+    ax.set_ylim(-0.6, max(len(rows), 1) - 0.4 + (0.5 if growth_pct else 0))
+    ax.set_yticks([])
+    ax.invert_yaxis()
+    ax.set_xlabel("Study year")
+    ax.set_title(title)
+    fig.tight_layout()
+    return fig
+
+
+def plot_cost_energy(history, front, marks=None, budget_cad=None, title="Capital cost and DER energy of every plan tried"):
+    """Every evaluated plan (compliant = filled, rejected = hollow grey) by capital cost and delivered
+    DER energy, the trade-off front of compliant plans, and marked plans: marks = {label: result}."""
+    fig, ax = plt.subplots(figsize=(8.5, 5))
+    ok = [r for r in history if r["compliant"]]
+    bad = [r for r in history if not r["compliant"] and r.get("stage") == "full"]
+    if bad:
+        ax.scatter([r["capital_cost_cad"] / 1e3 for r in bad], [r["der_energy_kwh_per_year"] / 1e3 for r in bad],
+                   s=18, facecolors="none", edgecolors="#b4b2a9", label="Rejected (breaks a limit)")
+    if ok:
+        ax.scatter([r["capital_cost_cad"] / 1e3 for r in ok], [r["der_energy_kwh_per_year"] / 1e3 for r in ok],
+                   s=18, color="#7f9fc6", label="Compliant")
+    if front:
+        ax.plot([r["capital_cost_cad"] / 1e3 for r in front], [r["der_energy_kwh_per_year"] / 1e3 for r in front],
+                "-o", color="#1f4e8c", ms=4, lw=1.5, label="Trade-off front")
+    for (label, r), marker, colour in zip((marks or {}).items(), ("*", "D", "s", "^"), ("#d85a30", "#1d9e75", "#7f77dd", "#ba7517")):
+        if r is not None:
+            ax.scatter([r["capital_cost_cad"] / 1e3], [r["der_energy_kwh_per_year"] / 1e3], marker=marker, s=160,
+                       color=colour, edgecolors="black", linewidths=0.6, zorder=5, label=label)
+    if budget_cad is not None:
+        ax.axvline(budget_cad / 1e3, color="#5f5e5a", ls="--", lw=1, label="Budget")
+    ax.set_xlabel("Capital cost (thousand CAD)")
+    ax.set_ylabel("Delivered DER energy (MWh per year)")
+    ax.set_title(title)
+    ax.legend(fontsize=8, loc="lower right")
+    fig.tight_layout()
+    return fig
+
+
+def plot_upgrade_map(engine, rows, title="Upgrade plan", labels=False):
+    """Network map with the sites of a plan marked: rows = upgrades.plan_rows(); a site is an
+    element ('line.x', 'transformer.t'; marked at its first bus) or a bus. Fleet-wide options
+    (customer PV settings) are listed in the legend."""
+    fig = plot_network_map(engine, title=title, labels=labels)
+    ax = fig.axes[0]
+    styles = {"reconductor": ("#d85a30", "o"), "transformer_upsize": ("#7f77dd", "s"), "transformer_tap": ("#7f77dd", "v"),
+              "voltage_regulator": ("#1d9e75", "D"), "capacitor": ("#ba7517", "^"), "utility_pv": ("#e8b923", "*")}
+    shown = set()
+    fleet = []
+    for r in rows:
+        kind, site = r["upgrade_type"], r["site"]
+        if kind not in styles:
+            fleet.append(r["option"])
+            continue
+        bus = net.bus_name(net.element_bus(engine, site)) if "." in site else site
+        xy = net.bus_xy(engine, bus)
+        if xy is None:
+            continue
+        colour, marker = styles[kind]
+        label = kind.replace("_", " ") if kind not in shown else None
+        shown.add(kind)
+        ax.scatter([xy[0]], [xy[1]], s=170, marker=marker, color=colour, edgecolors="black", linewidths=0.6, zorder=6, label=label)
+    for text in fleet:
+        ax.scatter([], [], s=0, label=f"All customer PV: {text}")
+    ax.legend(fontsize=7, loc="best")
     return fig

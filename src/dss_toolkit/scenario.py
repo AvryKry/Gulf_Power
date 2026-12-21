@@ -69,12 +69,18 @@ class TimeWindow:
 @dataclass(frozen=True)
 class DER:
     """One DER behind one customer. kind = "pv" today; new kinds only need a command builder in
-    timeseries.DER_BUILDERS. 'profile' is normalised (0-1) over the scenario's window."""
+    timeseries.DER_BUILDERS. 'profile' is normalised (0-1) over the scenario's window.
+    A DER at a bus instead of behind a customer (e.g. planner-sited PV from the upgrade catalogue):
+    give 'bus' (bus name or bus.nodes), 'phases' and 'kv' (the element's rated kV, line-to-line for
+    3 phases); 'customer' is then only a name for the site."""
     kind: str
     customer: str
     kva: float
     profile: np.ndarray = field(repr=False)
     pmpp: float = None
+    bus: str = None
+    phases: int = None
+    kv: float = None
 
     @property
     def name(self):
@@ -157,6 +163,21 @@ def rank_pv_days(pv_profiles_pu):
     return np.lexsort((-profiles.sum(axis=1), -profiles.max(axis=1)))
 
 
+def rank_demand_days(load_profiles_kw, profile_index=None):
+    """Day indices of 'load_profiles_kw' (profiles, days, steps) from the highest peak of the summed
+    demand to the lowest (rank 0 = worst case for under-voltage and overloads, where load growth
+    matters). profile_index = {customer: profile} (assign_load_profiles) sums the profiles the
+    customers actually use, a profile counted once per customer; None = every profile once."""
+    data = np.asarray(load_profiles_kw)
+    if profile_index is None:
+        total = data.sum(axis=0)
+    else:
+        counts = np.bincount(list(profile_index.values()), minlength=data.shape[0])
+        used = np.nonzero(counts)[0]
+        total = np.tensordot(counts[used], data[used], axes=1)
+    return np.lexsort((-total.sum(axis=1), -total.max(axis=1)))
+
+
 def sample_ranked_days(ranked_days, rank_interval, include_best_day=True):
     """[(rank, day)] for every 'rank_interval'-th rank, from rank 0 (worst), plus the last rank
     (best day, lowest peak) if 'include_best_day'."""
@@ -173,6 +194,21 @@ def choose_load_days(pv_days, use_matched_load_day, n_load_days, load_day_seed):
         return [int(d) for d in pv_days]
     rng = np.random.default_rng(load_day_seed)
     return [int(d) for d in rng.integers(n_load_days, size=len(pv_days))]
+
+
+def critical_steps(scenario):
+    """Step numbers of a scenario's hardest moments: the lowest net demand (demand - available DER
+    power; highest reverse flow, the over-voltage case) and the highest net demand (the
+    under-voltage and overload case). Used to screen plans before a full time series."""
+    n = scenario.window.n_steps
+    demand = np.zeros(n)
+    for p, _ in scenario.demand.values():
+        demand += np.asarray(p, dtype=float)
+    der = np.zeros(n)
+    for d in scenario.der:
+        der += d.available_power_kw
+    net_demand = demand - der
+    return sorted({int(np.argmin(net_demand)), int(np.argmax(net_demand))})
 
 
 # --- Demand (no OpenDSS needed) ----------------------------------------------------------------------
@@ -196,6 +232,27 @@ def build_demand(profile_index_by_customer, load_profiles_kw, load_window, power
         power_factors = ts.random_power_factors(rng, len(p_kw), power_factor_range)
         demand[customer] = (p_kw, ts.reactive_power(p_kw, power_factors))
     return demand
+
+
+def scale_demand_to_rating(demand, load_inventory):
+    """The same demand with every customer's profile rescaled so its peak equals the load's rated
+    kW (network.load_inventory), Q scaled with it. For networks whose loads are spot loads of many
+    kW (e.g. the IEEE 123 node feeder) used with measured household profiles."""
+    out = {}
+    for customer, (p, q) in demand.items():
+        p, q = np.asarray(p, dtype=float), np.asarray(q, dtype=float)
+        peak = p.max()
+        factor = load_inventory[customer]["kW"] / peak if peak > 0 else 0.0
+        out[customer] = (p * factor, q * factor)
+    return out
+
+
+def grow_demand(scenario, factor, year=None):
+    """A copy of 'scenario' with every customer's P and Q multiplied by 'factor' (e.g. load growth
+    (1 + g) ** year); DER, window and control unchanged. 'year' is added as a tag."""
+    demand = {c: (np.asarray(p, dtype=float) * factor, np.asarray(q, dtype=float) * factor) for c, (p, q) in scenario.demand.items()}
+    tags = dict(scenario.tags or {}, **({"year": year} if year is not None else {}), demand_factor=round(float(factor), 6))
+    return replace(scenario, demand=demand, tags=tags)
 
 
 # --- PV fleets (no OpenDSS needed) ---------------------------------------------------------------------

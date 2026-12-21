@@ -9,5 +9,9 @@ description = "Reusable OpenDSS (DSS-Python) bricks for power flow and DER hosti
 requires-python = ">=3.9"
 dependencies = ["dss-python", "numpy", "matplotlib", "pandas", "plotly"]
 
+[project.optional-dependencies]
+optimize = ["pymoo==0.6.2", "dash>=4.0"]          # upgrade optimization (pymoo) and the config page (Dash)
+optimize-extra = ["optuna>=5.0"]                  # optional second method ("tpe")
+
 [tool.setuptools.packages.find]
 where = ["src"]

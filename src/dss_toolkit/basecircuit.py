@@ -51,11 +51,18 @@ class BaseCircuit:
             load = info.loads[customer]
             commands.append(der_text.pv_command(f"pv_{customer}", load["bus"], len(net.bus_phases(load["bus"])), net.der_kv(load),
                                                 1.0, 1.0, daily_shape=PV_SHAPE, kvar_max=1.0, extra="enabled=no"))
+        # one InvControl per mode and PV phase count (see timeseries.control_groups)
+        self.pv_phases = {c: len(net.bus_phases(info.loads[c]["bus"])) for c in self.pv_candidates}
+        self.control_groups = {}
         for mode, control in self.controls.items():
             curve = f"toolkit_{mode}_curve"
-            commands += [der_text.xy_curve_command(curve, control.voltage_pu, control.output_pu),
-                         der_text.inverter_control_command(f"toolkit_{mode}", mode, curve,
-                                                           extra=f"{getattr(control, 'extra', '')} enabled=no".strip())]
+            groups = ts.control_groups(self.pv_phases, f"toolkit_{mode}") if self.pv_candidates else {f"toolkit_{mode}": []}
+            self.control_groups[mode] = {name: {c for c in groups[name]} for name in groups}
+            commands.append(der_text.xy_curve_command(curve, control.voltage_pu, control.output_pu))
+            for name in groups:              # created without a DERList (naming PV systems that are switched
+                # off crashed OpenDSS); _set_control gives each its PV before it is switched on
+                commands.append(der_text.inverter_control_command(name, mode, curve,
+                                                                  extra=f"{getattr(control, 'extra', '')} enabled=no".strip()))
         eng.run_commands(engine, commands)
         eng.set_daily_mode(engine, step_minutes)
         eng.solve(engine, verbose=False)               # initialise every element once before the first scenario
@@ -148,14 +155,19 @@ class BaseCircuit:
                 self.controls[mode] = control
         circuit = self.engine.ActiveCircuit
         enabled_pv = sorted(c for c, state in self.pv_state.items() if state is not None)
+        groups = {m: {name: [c for c in enabled_pv if c in members] for name, members in self.control_groups[m].items()}
+                  for m in self.controls}
         if mode is not None and enabled_pv and (mode, tuple(enabled_pv), self._pv_version) != self._control_der:
             # an InvControl keeps the ratings of its PV from when it read them: give it the current list
-            der_list = " ".join(f"PVSystem.pv_{c}" for c in enabled_pv)
-            eng.run_commands(self.engine, [f"edit InvControl.toolkit_{mode} DERList=[{der_list}]"])
+            for name, members in groups[mode].items():
+                if members:
+                    der_list = " ".join(f"PVSystem.pv_{c}" for c in members)
+                    eng.run_commands(self.engine, [f"edit InvControl.{name} DERList=[{der_list}]"])
             self._control_der = (mode, tuple(enabled_pv), self._pv_version)
         for m in self.controls:
-            circuit.SetActiveElement(f"InvControl.toolkit_{m}")
-            circuit.ActiveCktElement.Enabled = (m == mode and bool(enabled_pv))
+            for name, members in groups[m].items():
+                circuit.SetActiveElement(f"InvControl.{name}")
+                circuit.ActiveCktElement.Enabled = (m == mode and bool(members))
         # a control leaves its last setpoints in the PV systems: put every PV back to unity power
         # factor and full output whenever the control mode changes
         if mode != self._control:
