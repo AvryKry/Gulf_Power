@@ -1,0 +1,19 @@
+Network lvcircuit: 61 buses, 31 loads, 60 rated lines and transformers
+Evaluation: PV on 19 of 31 customers (60 %), PV day(s) [363] (rank [0]) and peak-demand day(s) [15]; screen at the critical steps: True
+Years: stages [0, 5, 10, 15] of 20.0, load growth 2 %/year (demand x1.35 in year 15), build year chosen: yes
+As it is: not compliant (31 customers outside the voltage limits, 0 lines and 0 transformers over their limit, V 1.077-1.101 pu)
+9 candidate sites (export_limit, inverter_setting, reconductor, transformer_tap, utility_pv); 200,201,625 possible plans
+Searching with 'ga' (Net present cost (minimise)), up to 1000 plans: at most about 7.6 min (one full run per plan and stage; the screen, shared stages and repeats make it less) ...
+  100/1000 plans evaluated in 6 s, no compliant plan yet
+  200/1000 plans evaluated in 18 s, best score -33683.6
+  300/1000 plans evaluated in 32 s, best score -130111
+  400/1000 plans evaluated in 43 s, best score -134119
+  500/1000 plans evaluated in 56 s, best score -187057
+  600/1000 plans evaluated in 62 s, best score -188633
+  700/1000 plans evaluated in 69 s, best score -189479
+727 plans evaluated in 67 s (0.09 s per plan); 490 compliant, 237 rejected at the screen
+Best plan (net_cost): tap_0950@transformer.transformer_mg1_tr1 (year 0)
+  capital 2,000 CAD (not discounted), DER energy 163,908 kWh/year (study average), net present cost -194,722 CAD
+Checking the 3 best plans over 7 days from day(s) [358, 15], every stage ...
+Hosting capacity sweep (6 penetrations, year-0 demand, as it is and with every upgrade of the best plan built) ...
+Results: results/avry_dev_2/lvcircuit/ga_net_cost

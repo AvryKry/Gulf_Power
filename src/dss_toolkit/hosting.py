@@ -33,7 +33,7 @@ from pathlib import Path
 import numpy as np
 from pandas.api import types as pd_types
 
-from . import engine as eng, network as net, results as res, timeseries as ts
+from . import engine as eng, extract, network as net, results as res, timeseries as ts
 
 
 @dataclass
@@ -45,6 +45,7 @@ class StudySetup:
     transformer_rating_kva: float = None   # rating used for the utilisation (None = nameplate)
     bus_coordinates: object = None   # coordinates file, {bus: (x, y)}, or a list of them (None = none)
     customer_phases: dict = None     # {load: "A"/"B"/"C"} (network.customer_phases) for per-phase results
+    extra_commands: tuple = ()       # commands run after compiling, before the voltage bases (e.g. upgrades.network_commands)
 
 
 # --- The circuit ---------------------------------------------------------------------------------
@@ -54,6 +55,7 @@ _BASE = {}   # reuse_circuit state per engine: circuit, marker, DER / control el
 def build_study_circuit(engine, setup):
     """Build the circuit of a setup (with its bus coordinates). Returns the circuit name."""
     return eng.build_circuit(engine, setup.circuit_source, setup.voltage_bases_kv,
+                             extra_commands=tuple(getattr(setup, "extra_commands", ()) or ()),
                              bus_coordinates=setup.bus_coordinates)
 
 
@@ -96,14 +98,15 @@ def prepare_circuit(engine, setup, scenario, reuse_circuit=False):
         _BASE.pop(id(engine), None)          # the rebuilt circuit is not a clean base for reuse
         reuse_circuit = False
     state = _BASE.get(id(engine))
-    circuit_ok = (reuse_circuit and state is not None and state["circuit"] == repr(setup.circuit_source)
+    key = repr((setup.circuit_source, tuple(getattr(setup, "extra_commands", ()) or ())))
+    circuit_ok = (reuse_circuit and state is not None and state["circuit"] == key
                   and state["marker"] in net.element_names(engine.ActiveCircuit.LoadShapes))
     if not circuit_ok:
         build_study_circuit(engine, setup)
         if reuse_circuit:
             marker = f"toolkit_base_{len(_BASE) + 1}"
             eng.run_commands(engine, [f"new LoadShape.{marker} npts=1 mult=(1)"])
-            state = _BASE[id(engine)] = {"circuit": repr(setup.circuit_source), "marker": marker, "elements": set(),
+            state = _BASE[id(engine)] = {"circuit": key, "marker": marker, "elements": set(),
                                          "taps": transformer_taps(engine)}
     if reuse_circuit:
         loads = net.element_names(engine.ActiveCircuit.Loads)
@@ -120,26 +123,47 @@ def prepare_circuit(engine, setup, scenario, reuse_circuit=False):
 
 
 # --- One scenario ----------------------------------------------------------------------------------
-def simulate(engine, setup, scenario, reuse_circuit=False):
-    """Run a scenario over its whole time window. Returns P, Q, V (customers x steps),
-    tx_P, tx_Q (steps x phases), der_P, der_Q (steps x DER), der_available_P (steps x DER, what
-    the DER could have delivered) and the scenario itself."""
+def simulate(engine, setup, scenario, reuse_circuit=False, assets=None, steps=None, after_commands=()):
+    """Run a scenario over its whole time window. Returns P, Q, V (customers x steps; V = lowest
+    phase), V_high (highest phase), tx_P, tx_Q (steps x phases), der_P, der_Q (steps x DER),
+    der_available_P (steps x DER, what the DER could have delivered), losses_kw (steps) and the
+    scenario itself.
+    assets: topology.Asset list (NetworkInfo.assets) to monitor -> asset_pct_max / assets, as with
+    basecircuit.BaseCircuit (needed for asset_summary and compliance). steps: solve only these step
+    numbers (a quick screen, see timeseries.run_daily); the results then have one column per
+    solved step. after_commands: commands run once the scenario's DER are in the circuit (e.g. an
+    export limit from upgrades.plan_scenario)."""
     elements = prepare_circuit(engine, setup, scenario, reuse_circuit)
+    eng.run_commands(engine, list(after_commands))
     loads = net.element_names(engine.ActiveCircuit.Loads)
     transformer = setup.transformer or net.element_names(engine.ActiveCircuit.Transformers)[0]
     w = scenario.window
-    records, converged = ts.run_daily(engine, w.n_steps, w.step_minutes,
-                                      {"loads": ts.record_loads(loads), "transformer": ts.record_transformer(transformer),
-                                       "der": ts.record_der(elements)})
+    recorders = {"loads": ts.record_loads(loads), "transformer": ts.record_transformer(transformer),
+                 "der": ts.record_der(elements), "losses": ts.record_losses(),
+                 "v_range": ts.record_load_voltage_range(engine, loads)}
+    positions = None
+    if assets is not None:
+        positions = extract.asset_positions(engine, assets)
+        recorders["assets"] = ts.record_asset_loading(positions)
+    records, converged = ts.run_daily(engine, w.n_steps, w.step_minutes, recorders, steps=steps)
+    n = w.n_steps if steps is None else len(steps)
     engine.ActiveCircuit.Transformers.Name = transformer
-    der = records["der"] if elements else np.zeros((w.n_steps, 2, 0))
+    der = records["der"] if elements else np.zeros((n, 2, 0))
     available = np.array([d.available_power_kw for d in scenario.der]).T if scenario.der else np.zeros((w.n_steps, 0))
-    return {"scenario": scenario, "loads": loads, "der": elements, "converged": converged,
-            "transformer": transformer,
-            "transformer_kva": setup.transformer_rating_kva or engine.ActiveCircuit.Transformers.kVA,
-            "P": records["loads"][:, 0, :].T, "Q": records["loads"][:, 1, :].T, "V": records["loads"][:, 2, :].T,
-            "tx_P": records["transformer"][:, 0, :], "tx_Q": records["transformer"][:, 1, :],
-            "der_P": der[:, 0, :], "der_Q": der[:, 1, :], "der_available_P": available}
+    if steps is not None:
+        available = available[list(steps)]
+    sim = {"scenario": scenario, "loads": loads, "der": elements, "converged": converged,
+           "transformer": transformer,
+           "transformer_kva": setup.transformer_rating_kva or engine.ActiveCircuit.Transformers.kVA,
+           "P": records["loads"][:, 0, :].T, "Q": records["loads"][:, 1, :].T, "V": records["loads"][:, 2, :].T,
+           "V_high": records["v_range"][:, 1, :].T,
+           "tx_P": records["transformer"][:, 0, :], "tx_Q": records["transformer"][:, 1, :],
+           "der_P": der[:, 0, :], "der_Q": der[:, 1, :], "der_available_P": available,
+           "losses_kw": records["losses"][:, 0], "steps": None if steps is None else list(steps)}
+    if positions is not None:
+        sim["assets"] = positions[0]
+        sim["asset_pct_max"] = records["assets"].max(axis=0) if len(positions[0]) else np.zeros(0)
+    return sim
 
 
 # --- Metrics (no OpenDSS needed) ---------------------------------------------------------------------
@@ -179,10 +203,12 @@ def phase_voltage_maxima(sim, customer_phases):
 ASSET_KINDS = {"head_transformer": "head_transformer", "transformer": "transformer", "mv_line": "mv_line", "lv_line": "lv_line"}
 
 
-def asset_summary(sim):
-    """All-asset columns of a simulation that monitored assets (BaseCircuit): highest loading of the
-    head (substation) transformer, of any other transformer, of any MV and of any LV line [% of
-    rating], and how many transformers / lines went over 100 %. NaN where a network has none."""
+def asset_summary(sim, line_limit_pct=100, transformer_limit_pct=100):
+    """All-asset columns of a simulation that monitored assets (BaseCircuit, or simulate with
+    'assets'): highest loading of the head (substation) transformer, of any other transformer, of
+    any MV and of any LV line [% of rating], and how many transformers / lines went over their
+    limit (default 100 %; the report's planning limit for lines is 80 %). NaN where a network has
+    none."""
     if "asset_pct_max" not in sim:
         return {}
     pct, kinds = np.asarray(sim["asset_pct_max"]), np.array([a.kind for a in sim["assets"]])
@@ -192,9 +218,78 @@ def asset_summary(sim):
         out[f"max_{kind}_utilisation_pct"] = float(values.max()) if len(values) else np.nan
     transformer = np.isin(kinds, ["head_transformer", "transformer"])
     line = np.isin(kinds, ["mv_line", "lv_line"])
-    out["n_overloaded_transformers"] = int((pct[transformer] > 100).sum())
-    out["n_overloaded_lines"] = int((pct[line] > 100).sum())
+    out["n_overloaded_transformers"] = int((pct[transformer] > transformer_limit_pct).sum())
+    out["n_overloaded_lines"] = int((pct[line] > line_limit_pct).sum())
     return out
+
+
+INVALID_VOLTAGE_PU = 2.0      # compliance(): a customer voltage above this means the power flow result is not valid
+
+
+def window_average(values, step_minutes, window_minutes):
+    """Moving average of 'values' (..., steps) over 'window_minutes' (whole steps, at least one).
+    With steps of 10 minutes or longer (e.g. 30-minute profiles) each step already is a 10-minute
+    or longer average, so the values come back unchanged."""
+    width = max(1, int(round(window_minutes / step_minutes)))
+    values = np.asarray(values, dtype=float)
+    if width == 1 or values.shape[-1] < width:
+        return values
+    kernel = np.ones(width) / width
+    return np.apply_along_axis(lambda row: np.convolve(row, kernel, mode="valid"), -1, values)
+
+
+def compliance(sim, voltage_limits, voltage_average_minutes=10, line_limit_pct=80, transformer_limit_pct=100):
+    """Does a simulation meet the planning limits? Report section 4.1: customer voltage within
+    'voltage_limits' [pu] on 'voltage_average_minutes' averages (lowest phase against the lower
+    limit, highest phase against the upper), every rated line below 'line_limit_pct' % of its
+    ampacity and every transformer below 'transformer_limit_pct' % of nameplate (regulators are not
+    judged on loading). A power flow that did not converge, or that gives impossible values (not
+    finite, or a voltage above INVALID_VOLTAGE_PU), counts as non-compliant. The sim needs
+    monitored assets (simulate(..., assets=...)). Voltage unbalance is not checked yet.
+    Returns a dict: compliant, the counts of each violation, the extreme values, and 'violation'
+    = one graded number (0 when compliant) that tells an optimizer how far a plan is from passing."""
+    step = sim["scenario"].window.step_minutes
+    minutes = voltage_average_minutes if sim.get("steps") is None else 0     # screened steps are not consecutive
+    v_low = window_average(sim["V"], step, minutes)
+    v_high = window_average(sim.get("V_high", sim["V"]), step, minutes)
+    low, high = voltage_limits
+    under = set(np.flatnonzero((v_low < low).any(axis=1)))
+    over = set(np.flatnonzero((v_high > high).any(axis=1)))
+    pct = np.asarray(sim.get("asset_pct_max", []), dtype=float)
+    assets = sim.get("assets", [])
+    is_line = np.array([a.kind.endswith("_line") for a in assets], dtype=bool)
+    is_tx = np.array([a.kind.endswith("transformer") and a.group != "regulator" for a in assets], dtype=bool)
+    line_pct = pct[is_line] if len(pct) else np.zeros(0)
+    tx_pct = pct[is_tx] if len(pct) else np.zeros(0)
+    n_lines, n_tx = int((line_pct > line_limit_pct).sum()), int((tx_pct > transformer_limit_pct).sum())
+    v_min, v_max = float(v_low.min()), float(v_high.max())
+    line_max = float(line_pct.max()) if len(line_pct) else 0.0
+    tx_max = float(tx_pct.max()) if len(tx_pct) else 0.0
+    # a solution with impossible values (not finite, or above INVALID_VOLTAGE_PU) is not a real solution
+    valid = np.isfinite([v_min, v_max, line_max, tx_max]).all() and v_max < INVALID_VOLTAGE_PU
+    converged = bool(sim["converged"]) and bool(valid)
+    if not valid:
+        v_max, line_max, tx_max = (min(x, INVALID_VOLTAGE_PU) if np.isfinite(x) else INVALID_VOLTAGE_PU
+                                   for x in (v_max, line_max, tx_max))
+    violation = (len(under | over) + n_lines + n_tx + (0 if converged else 10)
+                 + 100 * (max(0.0, v_max - high) + max(0.0, low - v_min))
+                 + max(0.0, line_max - line_limit_pct) / 10 + max(0.0, tx_max - transformer_limit_pct) / 10)
+    return {"compliant": converged and not under and not over and n_lines == 0 and n_tx == 0,
+            "n_noncompliant_customers": len(under | over), "n_undervoltage_customers": len(under),
+            "n_overvoltage_customers": len(over), "n_overloaded_lines": n_lines,
+            "n_overloaded_transformers": n_tx, "v_min_pu": v_min, "v_max_pu": v_max,
+            "max_line_loading_pct": line_max, "max_transformer_loading_pct": tx_max,
+            "converged": converged, "violation": float(violation)}
+
+
+def energy_summary(sim):
+    """Energy over the simulated window [kWh]: DER available / delivered / curtailed (every DER,
+    customer and planner-sited) and circuit losses."""
+    hours = sim["scenario"].window.hours_per_step
+    available, delivered, curtailed, _, _ = pv_energy(sim)
+    losses = float(np.sum(sim.get("losses_kw", 0.0)) * hours)
+    return {"der_available_kwh": available, "der_delivered_kwh": delivered, "der_curtailed_kwh": curtailed,
+            "losses_kwh": losses}
 
 
 def summarise(sim, limits, customer_phases=None):
@@ -293,15 +388,19 @@ def worst_case_pv_profile(engine, setup, scenario, candidates, reuse_circuit=Fal
     return int(np.argmax(v_max)), v_max
 
 
-def hosting_capacity(table, max_utilisation_pct=100):
+def hosting_capacity(table, max_utilisation_pct=100, passed_column=None):
     """Largest penetration for which this and every lower penetration has no non-compliant customer
     and a transformer utilisation within 'max_utilisation_pct' %. 'table' = DataFrame or list of rows
     with 'penetration_pct', 'n_noncompliant_customers' and 'transformer_utilisation_pct'.
-    None if even the lowest fails."""
+    passed_column: instead, judge each row by this True / False column (e.g. "compliant" from
+    compliance()). None if even the lowest fails."""
     rows = table.to_dict("records") if hasattr(table, "to_dict") else list(table)
     capacity = None
     for r in sorted(rows, key=lambda r: r["penetration_pct"]):
-        if r["n_noncompliant_customers"] > 0 or r["transformer_utilisation_pct"] > max_utilisation_pct:
+        if passed_column is not None:
+            if not r[passed_column]:
+                break
+        elif r["n_noncompliant_customers"] > 0 or r["transformer_utilisation_pct"] > max_utilisation_pct:
             break
         capacity = r["penetration_pct"]
     return capacity

@@ -1,0 +1,63 @@
+{
+  "objective_form": "net_cost",
+  "terms": {
+    "capital_cost": {
+      "enabled": true,
+      "weight": 1.0
+    },
+    "losses": {
+      "enabled": true,
+      "weight": 1.0,
+      "value_cad_per_kwh": 0.1
+    },
+    "curtailment": {
+      "enabled": false,
+      "weight": 1.0,
+      "value_cad_per_kwh": 0.1
+    },
+    "der_energy": {
+      "enabled": true,
+      "weight": 1.0,
+      "value_cad_per_kwh": 0.1
+    },
+    "risk": {
+      "enabled": false,
+      "weight": 1.0,
+      "value_cad_per_risk_point": 0.0,
+      "bus_risk_file": ""
+    }
+  },
+  "economics": {
+    "study_years": 20.0,
+    "discount_rate_pct": 5.0,
+    "salvage_value": false
+  },
+  "budget_cad": 250000.0,
+  "limits": {
+    "voltage_pu": [
+      0.94,
+      1.06
+    ],
+    "voltage_average_minutes": 10.0,
+    "line_loading_max_pct": 80.0,
+    "transformer_loading_max_pct": 100.0
+  },
+  "future": {
+    "load_growth_pct_per_year": 2.0,
+    "stage_years": [
+      0,
+      5,
+      10,
+      15
+    ],
+    "choose_build_year": true
+  },
+  "notes": {
+    "value_cad_per_kwh": "Placeholder 0.10 CAD/kWh: BC Hydro pays community generators 10 cents/kWh for energy returned to the grid (rate design changes effective July 1, 2026). Losses are valued at the same price (assumption). For comparison: BC Hydro residential energy charge 10.97 (Step 1) / 14.08 (Step 2) c/kWh, flat rate 12.63 c/kWh.",
+    "curtailment": "Off by default: curtailed energy is already missing from delivered DER energy; turning this on counts it twice (a deliberate extra penalty only).",
+    "discount_rate_pct": "Assumption: 5 % real discount rate, 20 study years.",
+    "salvage_value": "Off by default. On: equipment still in service at the end of the study is credited with its remaining value (straight line over the catalogue's life_years), discounted.",
+    "future": "Assumption: 2 %/year load growth on every customer, compounded; stages at years 0, 5, 10, 15, each standing for the years until the next stage.",
+    "limits": "Report section 4.1: 0.94-1.06 pu on 10-minute averages, lines below 80 % of ampacity, transformers below nameplate."
+  }
+}

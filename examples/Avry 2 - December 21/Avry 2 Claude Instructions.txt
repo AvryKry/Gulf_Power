@@ -1,0 +1,7 @@
+This toolkit revision cycle focusses on the first stage integration of the optimization layer to the toolkit
+
+This revision involves a couple of components - Optimization toolbox selection, optimization methodology translation, objective function drafting and UI design, basic upgrade catalogue framing, connecting the catalogue, the optimizer toolbox, and the objective function with an example network in Python using teh existing toolkit for power flow time series and hosting capacity determination, and developing the outputs of an optimization run
+
+Since I have given you so much context of meeting minutes and deliverables, instead of explaining each of these points in detail, assess and synthesize as much as you can from the context I have already given you, and then return with clarifying questions. The context should point you in a direction, but I should give you more explicit instructions, so you should have a lot of clarifying questions this time. In fact, you can ask a clarifying question as broad as "describe ___ section/functionality in more detail", since I am sure some of the parts I described above are more completely addressed than others in the context I have given you.
+
+Consider this a starting point, where due to these instructions, we both know the pieces that need to be created. Next, we use your compute to both understand the context that currently exists to aid in constructing these pieces. Next, I will fill in the gaps and flesh out the instructions more once we both understand the scope of the context

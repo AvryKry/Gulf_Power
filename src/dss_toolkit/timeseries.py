@@ -67,9 +67,12 @@ def pv_der_commands(d, load_info, step_minutes):
     no control the PV runs at unity power factor. Its kV is the bus voltage base (network.der_kv), so
     an inverter control reads the same per-unit voltage as the node voltages the tool reports."""
     shape = f"shape_{d.name}"
+    if getattr(d, "bus", None):                         # a DER at a bus (e.g. planner-sited PV), not behind a customer
+        bus, phases, kv = d.bus, d.phases or len(net.bus_phases(d.bus)), d.kv
+    else:
+        bus, phases, kv = load_info["bus"], len(net.bus_phases(load_info["bus"])), net.der_kv(load_info)
     return [der_text.loadshape_command(shape, d.profile, interval_minutes=step_minutes, use_actual=False),
-            der_text.pv_command(d.name, load_info["bus"], len(net.bus_phases(load_info["bus"])), net.der_kv(load_info),
-                                d.kva, d.pmpp, daily_shape=shape, kvar_max=d.kva)]
+            der_text.pv_command(d.name, bus, phases, kv, d.kva, d.pmpp, daily_shape=shape, kvar_max=d.kva)]
 
 
 # One command builder per DER kind: add "storage", "ev" ... here as the toolkit grows
@@ -85,19 +88,31 @@ def der_commands(der_list, inventory, step_minutes):
     for d in der_list:
         if d.kind not in DER_BUILDERS:
             raise NotImplementedError(f"DER kind '{d.kind}' has no builder yet (see timeseries.DER_BUILDERS)")
-        commands += DER_BUILDERS[d.kind](d, inventory[d.customer], step_minutes)
+        commands += DER_BUILDERS[d.kind](d, None if getattr(d, "bus", None) else inventory[d.customer], step_minutes)
     return commands
 
 
+def control_groups(der_phases, name=INVERTER_CONTROL_NAME):
+    """{InvControl name: DER elements}: one InvControl per phase count of {element: number of phases}.
+    OpenDSS gives an InvControl the bus of the FIRST element of its DERList but the phase count of
+    the LAST: a 3-phase DER listed after a 1-phase one on a single-node bus adds floating nodes to
+    that bus and the power flow fails (wrong or huge voltages). Same phase count = same InvControl
+    behaviour; one phase count keeps the plain name, so networks with one kind of PV are unchanged."""
+    counts = sorted(set(der_phases.values()))
+    return {name if len(counts) == 1 else f"{name}_{n}ph": [e for e, p in der_phases.items() if p == n] for n in counts}
+
+
 def inverter_control_commands(control, der_elements):
-    """Commands for a scenario's InverterControl (curve + InvControl acting on 'der_elements');
-    [] when there is no control or no DER."""
+    """Commands for a scenario's InverterControl: one curve + InvControl acting on 'der_elements'
+    (a list), or one InvControl per phase count when 'der_elements' is {element: number of phases}
+    (see control_groups); [] when there is no control or no DER."""
     if control is None or not der_elements:
         return []
+    groups = control_groups(der_elements) if isinstance(der_elements, dict) else {INVERTER_CONTROL_NAME: list(der_elements)}
     curve = f"{INVERTER_CONTROL_NAME}_curve"
-    return [der_text.xy_curve_command(curve, control.voltage_pu, control.output_pu),
-            der_text.inverter_control_command(INVERTER_CONTROL_NAME, control.mode, curve, der_elements,
-                                              extra=getattr(control, "extra", ""))]
+    return [der_text.xy_curve_command(curve, control.voltage_pu, control.output_pu)] + [
+        der_text.inverter_control_command(name, control.mode, curve, elements, extra=getattr(control, "extra", ""))
+        for name, elements in groups.items()]
 
 
 def existing_der(engine):
@@ -133,14 +148,23 @@ def apply_scenario(engine, scenario):
         raise KeyError(f"customers not in the circuit: {missing[:5]}")
     step = scenario.window.step_minutes
     der_elements = [f"{DER_CLASSES[d.kind]}.{d.name}" for d in scenario.der]
-    pv_elements = [e for e, d in zip(der_elements, scenario.der) if d.kind == "pv"]
-    control = inverter_control_commands(scenario.inverter_control, pv_elements)
+    # the scenario's inverter control acts on every PV (customer and planner-sited), one InvControl per
+    # phase count (see control_groups)
+    pv_phases = {e: _der_phases(d, inventory) for e, d in zip(der_elements, scenario.der) if d.kind == "pv"}
+    control = inverter_control_commands(scenario.inverter_control, pv_phases)
     commands = demand_commands(scenario.demand, step) + der_commands(scenario.der, inventory, step) + control
     eng.run_commands(engine, edit_if_exists(commands, existing_der(engine)))
     existing = {e.lower() for e in der_elements} | {f"load.{c.lower()}" for c in inventory} | {"line." + n.lower() for n in net.element_names(engine.ActiveCircuit.Lines)}
     eng.run_commands(engine, [f"edit {element} bus1={bus}" for element, bus in (getattr(scenario, "connections", None) or {}).items()
                               if element.lower() in existing])
-    return der_elements, [f"InvControl.{INVERTER_CONTROL_NAME}"] if control else []
+    names = control_groups(pv_phases) if control else {}
+    return der_elements, [f"InvControl.{name}" for name in names]
+
+
+def _der_phases(d, inventory):
+    if getattr(d, "bus", None):
+        return d.phases or len(net.bus_phases(d.bus))
+    return len(net.bus_phases(inventory[d.customer]["bus"]))
 
 
 def set_elements_enabled(engine, elements, enabled):
@@ -150,14 +174,19 @@ def set_elements_enabled(engine, elements, enabled):
 
 
 # --- Stepping through time ---------------------------------------------------------------------------
-def run_daily(engine, n_steps, step_minutes, recorders):
+def run_daily(engine, n_steps, step_minutes, recorders, steps=None):
     """Solve n_steps time steps in daily mode (works for windows longer than one day). 'recorders' =
     {name: function(engine)} is called after every step; returns ({name: array, one row per step},
-    whether every step converged)."""
+    whether every step converged). steps: solve only these step numbers (0 = first step of the
+    window), e.g. the peak-PV and peak-load steps for a quick screen; each is solved from the
+    state the previous solve left (controls such as regulator taps carry over), so results can
+    differ slightly from the same step of a full run."""
     eng.set_daily_mode(engine, step_minutes)
     records = {name: [] for name in recorders}
     converged = True
-    for _ in range(n_steps):
+    for k in (range(n_steps) if steps is None else steps):
+        if steps is not None:
+            eng.run_commands(engine, [f"Set sec={k * step_minutes * 60:g} hour=0"])
         converged &= eng.solve(engine, verbose=False)
         for name, record in recorders.items():
             records[name].append(record(engine))
@@ -169,6 +198,43 @@ def record_loads(load_names):
     def record(engine):
         results = extract.load_results(engine, extract.node_voltages(engine))
         return np.array([[results[n][1], results[n][2], results[n][3]] for n in load_names]).T
+    return record
+
+
+def record_losses():
+    """Recorder: total circuit losses (P [kW], Q [kvar]) of the step."""
+    def record(engine):
+        return np.asarray(engine.ActiveCircuit.Losses, dtype=float) / 1000
+    return record
+
+
+def record_asset_loading(positions):
+    """Recorder: loading [% of rating] of every asset of extract.asset_positions()."""
+    def record(engine):
+        return extract.asset_loading(engine, positions)
+    return record
+
+
+def load_node_index(engine, load_names):
+    """(positions in AllBusVmagPu of every node of every load, start of each load's nodes), for
+    record_load_voltage_range()."""
+    nodes = {n.lower(): i for i, n in enumerate(engine.ActiveCircuit.AllNodeNames)}
+    flat, starts = [], []
+    for load in load_names:
+        bus_text = net.element_bus(engine, f"Load.{load}").lower()
+        bus = net.bus_name(bus_text)
+        starts.append(len(flat))
+        flat += [nodes[f"{bus}.{p}"] for p in sorted(net.bus_phases(bus_text)) if f"{bus}.{p}" in nodes]
+    return np.array(flat, dtype=int), np.array(starts, dtype=int)
+
+
+def record_load_voltage_range(engine, load_names):
+    """Recorder: (lowest, highest) phase voltage [pu] of every load, shape (2, n_loads). The
+    highest phase matters for over-voltage at 3-phase customers (record_loads keeps the lowest)."""
+    flat, starts = load_node_index(engine, load_names)
+    def record(eng_):
+        v = np.asarray(eng_.ActiveCircuit.AllBusVmagPu)[flat]
+        return np.array([np.minimum.reduceat(v, starts), np.maximum.reduceat(v, starts)])
     return record
 
 
