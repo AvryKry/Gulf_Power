@@ -67,7 +67,7 @@ BUS_COORDINATES_FILE_NAME = None      # 'bus, x, y' list or SetBusXY file; None 
 PROFILE_FOLDER = None                                        # folder of the .npy profiles (None = DATA_FOLDER)
 LOAD_PROFILE_FILE_NAME = "Residential load data 30-min resolution.npy"   # (profiles, 365 days, 48 steps) in kW
 PV_PROFILE_FILE_NAME = "Residential PV data 30-min resolution.npy"       # (365 days, 48 steps), normalised 0-1
-VOLTAGE_LIMITS_PU = (0.94, 1.06)                             # steady-state (averaged) customer voltage band
+VOLTAGE_LIMITS_PU = (0.94, 1.10)                             # steady-state (averaged) customer voltage band
 FIXED_LOAD_SHAPES = {}                                       # {load: shape} to fix by hand; {load: None} = random
 RATING_OVERRIDES_KVA = {}                                    # {transformer: kVA} replaces a nameplate rating
 # CRE21 (Team Nando Tutorial 4, put its tut_4_data folder in examples/Tut 4/):
