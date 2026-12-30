@@ -67,7 +67,7 @@ BUS_COORDINATES_FILE_NAME = None      # 'bus, x, y' list or SetBusXY file; None 
 PROFILE_FOLDER = None                                        # folder of the .npy profiles (None = DATA_FOLDER)
 LOAD_PROFILE_FILE_NAME = "Residential load data 30-min resolution.npy"   # (profiles, 365 days, 48 steps) in kW
 PV_PROFILE_FILE_NAME = "Residential PV data 30-min resolution.npy"       # (365 days, 48 steps), normalised 0-1
-VOLTAGE_LIMITS_PU = (0.94, 1.10)                             # statutory limits at the customers
+VOLTAGE_LIMITS_PU = (0.94, 1.06)                             # steady-state (averaged) customer voltage band
 FIXED_LOAD_SHAPES = {}                                       # {load: shape} to fix by hand; {load: None} = random
 RATING_OVERRIDES_KVA = {}                                    # {transformer: kVA} replaces a nameplate rating
 # CRE21 (Team Nando Tutorial 4, put its tut_4_data folder in examples/Tut 4/):
@@ -134,7 +134,8 @@ POWER_FACTOR_RANGE = (0.90, 0.98)
 RANDOMIZE_PHASE_CONNECTION = False                           # True: single-phase customers get a random phase
 PHASE_CONNECTION_SEED = 1                                    # (PV follows its customer's phase)
 
-# ---- 7. Pass / fail and hosting capacity ----------------------------------------------------
+# ---- 7. Pass / fail (VUF_LIMIT_* are still used, section 1; the rest are read by the commented-out
+#         sweep in section 4 below only -- kept so settings.json still has them if that code returns) --
 VIOLATION_THRESHOLD = 10                                     # largest violation score a day-case may have and pass
 VIOLATION_THRESHOLD_UNIT = "pct_of_customers"                # "customers" or "pct_of_customers"
 TRANSFORMER_OVERLOAD_WEIGHT = 5                              # each overloaded transformer counts as this many violations
@@ -148,6 +149,20 @@ PASS_SHARE_THRESHOLD_PCT = 90                                # % of day-cases th
 # ---- 8. Outputs: any of the groups below (tables and settings.json are always saved) ----------
 OUTPUTS = ("study_figures", "penetration_figures", "box_plots", "network_map_html")
 RESULTS_FOLDER = "results/tut4"                              # from the repo root; then <network>/<run type>/
+
+# ---- 9. NEW: one site's hosting capacity by binary search -------------------------------------
+SITE_CUSTOMER = "Load_MG1_1"                                 # the one customer/house to test (must be a random
+                                                              # customer of this network -- see fixed_loads.csv /
+                                                              # the printed customer count for what is available)
+BACKGROUND_PV_PENETRATIONS_PCT = (0, 25, 50, 75, 100)        # one "made up" PV scenario elsewhere per search,
+                                                              # not a sweep of many random runs (section 3 random build)
+BACKGROUND_PV_BUILD_RUN_INDEX = 0                            # which run's seeds build that one-off background fleet
+BINARY_SEARCH_MODES = ("pv", "pv_volt_watt", "pv_volt_var")  # modes to search (no_pv has no capacity to find)
+LINE_OVERLOAD_PCT = 80                                       # instantaneous: any step over this % of a line's rating
+TRANSFORMER_OVERLOAD_PCT = 100                               # instantaneous: any step over this % of nameplate
+BINARY_SEARCH_START_KVA = 10.0                               # first site size tried above 0 kVA
+BINARY_SEARCH_MAX_KVA = 500.0                                # giving-up size if nothing ever fails
+BINARY_SEARCH_TOLERANCE_KVA = 1.0                            # stop bisecting once the bracket is this narrow
 
 # =============================================================================================
 # 1. Network: compile once, read it, give every bus coordinates
@@ -302,177 +317,249 @@ print(f"{anon(network_name, 'circuit')}: {N_RUNS_PER_PENETRATION} runs x 1 week 
       f"about {hosting.format_duration(expected)} (timed on this week, so probably less)")
 
 # =============================================================================================
-# 4. Run: every randomized run x PV mode x penetration, all on the one simulated week
+# COMMENTED OUT (Dec 29, 2026): the original Monte-Carlo sweep hosting-capacity check (sections
+# 4-8 below -- run, score, pass-share, hosting capacity, and every figure built on it). Kept for
+# reference only; not executed. A fresh binary-search hosting-capacity method goes below it.
 # =============================================================================================
-time_series = res.TimeSeriesAverage()                        # the week's time series, averaged over runs
+# # =============================================================================================
+# # 4. Run: every randomized run x PV mode x penetration, all on the one simulated week
+# # =============================================================================================
+# time_series = res.TimeSeriesAverage()                        # the week's time series, averaged over runs
 
 
-def keep_time_series(sim, row):
-    if row["pv_rank"] in day_names:
-        time_series.add((row["penetration_pct"], row["pv_mode"], row["pv_rank"]), sim)
+# def keep_time_series(sim, row):
+#     if row["pv_rank"] in day_names:
+#         time_series.add((row["penetration_pct"], row["pv_mode"], row["pv_rank"]), sim)
 
 
-table, _ = hosting.run_study(
-    engine, setup, week_scenarios(), base_circuit=base,
-    results_file=lambda row: penetration_folder(row["penetration_pct"]) / "runs.csv",
-    on_simulation=keep_time_series, n_scenarios=n_runs, progress_every=max(1, n_runs // 10),
-    steady_state_average_minutes=STEADY_STATE_AVERAGE_MINUTES)
-if not table["converged"].all():
-    print(f"WARNING: {(~table['converged']).sum()} runs did not converge at every step (see 'converged' in runs.csv)")
+# table, _ = hosting.run_study(
+#     engine, setup, week_scenarios(), base_circuit=base,
+#     results_file=lambda row: penetration_folder(row["penetration_pct"]) / "runs.csv",
+#     on_simulation=keep_time_series, n_scenarios=n_runs, progress_every=max(1, n_runs // 10),
+#     steady_state_average_minutes=STEADY_STATE_AVERAGE_MINUTES)
+# if not table["converged"].all():
+#     print(f"WARNING: {(~table['converged']).sum()} runs did not converge at every step (see 'converged' in runs.csv)")
+
+# # =============================================================================================
+# # 5. Pass share, averages over runs, hosting capacity
+# # =============================================================================================
+# mode_labels, mode_colours = sc.PV_MODES, plots.PV_MODE_COLOURS
+# scored = hosting.score_day_cases(table, max_violations, TRANSFORMER_OVERLOAD_WEIGHT, LINE_OVERLOAD_WEIGHT,
+#                                  PHASE_BALANCE_WEIGHT)
+# scored["noncompliant_customer_pct"] = 100 * scored["n_noncompliant_customers"] / len(info.loads)
+# pass_shares = hosting.pass_share_table(scored)
+# averaged = hosting.average_runs(scored, ("pv_mode", "penetration_pct", "pv_rank"))
+# scored.to_csv(run_folder / "day_cases.csv", index=False)
+# pass_shares.to_csv(run_folder / "pass_share_by_penetration.csv", index=False)
+# averaged.to_csv(run_folder / "runs_averaged_by_day.csv", index=False)
+# reports.print_summary_table(pass_shares, [
+#     ("PV mode", "pv_mode", "s"), ("PV %", "penetration_pct", "d"), ("Day-cases", "n_day_cases", "d"),
+#     ("Passed", "n_passed", "d"), ("Pass share (%)", "pass_share_pct", ".1f"),
+#     ("V violations", "n_voltage_violation_cases", "d"), ("Transf. overload", "n_transformer_overload_cases", "d"),
+#     ("Line overload", "n_line_overload_cases", "d"), ("Phase unbalance", "n_phase_violation_cases", "d"),
+#     ("Mean score", "mean_violation_score", ".2f"), ("Worst score", "max_violation_score", "d")],
+#     f"Day-cases passing (score <= {max_violations:g}; each overloaded transformer = {TRANSFORMER_OVERLOAD_WEIGHT}, "
+#     f"each overloaded line = {LINE_OVERLOAD_WEIGHT}, each bus over its VUF limit = {PHASE_BALANCE_WEIGHT})")
+# if plan.is_sweep:
+#     pv_pass_shares = pass_shares[pass_shares["pv_mode"] != "no_pv"]
+#     capacity = hosting.hosting_capacity_from_pass_share(pv_pass_shares, PASS_SHARE_THRESHOLD_PCT)
+#     capacity.to_csv(run_folder / "hosting_capacity.csv", index=False)
+#     reports.print_summary_table(capacity, [
+#         ("PV mode", "pv_mode", "s"), ("Hosting capacity (%)", "hosting_capacity_pct", "d"),
+#         ("Day-cases", "n_day_cases", "d"), ("Passed", "n_passed", "d"), ("Pass share (%)", "pass_share_pct", ".1f")],
+#         f"Hosting capacity: at least {PASS_SHARE_THRESHOLD_PCT} % of day-cases pass at it and every lower penetration")
+
+# # Metrics shown against PV day rank / penetration: only those this network has. The hosting capacity
+# # check covers steady-state voltage, line current limits, transformer/regulator loading and phase
+# # balance (VUF) only; PV curtailment and PV power are not part of the check and are not shown here.
+# ALL_METRICS = {"n_noncompliant_customers": "Non-compliant customers", "v_max_pu": "Highest customer voltage (pu)",
+#                "max_head_transformer_utilisation_pct": "Head transformer, peak loading (%)",
+#                "max_transformer_utilisation_pct": "Distribution transformers, highest loading (%)",
+#                "max_mv_line_utilisation_pct": "MV lines, highest loading (%)",
+#                "max_lv_line_utilisation_pct": "LV lines, highest loading (%)",
+#                "max_vuf_pct": "Highest phase voltage unbalance, VUF (%)"}
+# METRICS = {c: label for c, label in ALL_METRICS.items() if c in averaged and averaged[c].notna().any()}
+# HLINES = {"v_max_pu": VOLTAGE_LIMITS_PU[1], **{c: 100 for c in METRICS if c.endswith("utilisation_pct")}}
+
+
+# def rows_at(frame, penetration_pct):
+#     """Rows of one penetration plus the no-PV baseline (no PV is simulated once, at 0 %)."""
+#     at = frame["penetration_pct"].isna() if penetration_pct is None else frame["penetration_pct"].eq(penetration_pct)
+#     return frame[at | frame["pv_mode"].eq("no_pv")]
+
+
+# def penetration_text(penetration_pct):
+#     return "PV sites" if penetration_pct is None else f"{penetration_pct} % PV penetration"
+
+
+# def runs_text():
+#     return f"{N_RUNS_PER_PENETRATION} runs x 1 week ({window.label})"
+
+
+# # =============================================================================================
+# # 6. Study figures (fig01, fig03-06, in the run folder)
+# # =============================================================================================
+# if "network_map_html" in OUTPUTS:
+#     interactive.save_network_html(interactive.network_figure(info, coords, title=f"{network_name} network"),
+#                                   run_folder / "network_map.html")
+# if "study_figures" in OUTPUTS:
+#     plots.save_figure(plots.plot_network_map(engine, title=f"{network_name} network",
+#                                              labels=False if big_network else "short"), run_folder / "fig01_network_map.png")
+#     print("fig02 skipped (PV day ranking): not applicable -- one continuous week is simulated, not ranked days")
+#     if plan.is_sweep:
+#         for number, (rank, day_name) in zip((3, 4), day_names.items()):
+#             plots.save_figure(plots.plot_metrics_vs_x(
+#                 averaged[averaged["pv_rank"].eq(rank) & averaged["pv_mode"].ne("no_pv")], "penetration_pct", METRICS,
+#                 "pv_mode", f"PV modes by penetration, {day_name.replace('_', ' ')} (rank {rank}), "
+#                            f"mean of {N_RUNS_PER_PENETRATION} runs", mode_labels,
+#                 xlabel="PV penetration (% of customers)", hlines=HLINES, group_colours=mode_colours),
+#                 run_folder / f"fig{number:02d}_modes_by_penetration_{day_name}.png")
+#         notes = [f"{int(r['n_passed'])} of {int(r['n_day_cases'])} day-cases passed ({r['pass_share_pct']:.1f} %)"
+#                  if r["hosting_capacity_pct"] == r["hosting_capacity_pct"] else "lowest penetration failed"
+#                  for r in capacity.to_dict("records")]
+#         plots.save_figure(plots.plot_bars(
+#             [mode_labels[m] for m in capacity["pv_mode"]], list(capacity["hosting_capacity_pct"]),
+#             "Hosting capacity (% of customers)", "PV hosting capacity per PV mode", missing_text="fails at lowest %",
+#             colours=[mode_colours[m] for m in capacity["pv_mode"]], notes=notes,
+#             footnote=f"Day-case passes: violation score <= {max_violations:g} (each overloaded transformer = "
+#                      f"{TRANSFORMER_OVERLOAD_WEIGHT}, line = {LINE_OVERLOAD_WEIGHT}, unbalanced bus = "
+#                      f"{PHASE_BALANCE_WEIGHT}); hosting capacity needs >= "
+#                      f"{PASS_SHARE_THRESHOLD_PCT} % of day-cases passing ({runs_text()} per penetration)."),
+#             run_folder / "fig05_hosting_capacity.png")
+#         plots.save_figure(plots.plot_metrics_vs_x(
+#             pv_pass_shares, "penetration_pct",
+#             {"pass_share_pct": "Day-cases passing (%)", "voltage_violation_case_pct": "Day-cases with voltage violations (%)",
+#              "transformer_overload_case_pct": "Day-cases with a transformer overload (%)",
+#              "line_overload_case_pct": "Day-cases with a line overload (%)"}, "pv_mode",
+#             f"Day-cases by penetration ({runs_text()} each)", mode_labels, xlabel="PV penetration (% of customers)",
+#             hlines={"pass_share_pct": PASS_SHARE_THRESHOLD_PCT}, group_colours=mode_colours),
+#             run_folder / "fig06_pass_share_by_penetration.png")
+
+# # =============================================================================================
+# # 7. Figures for each penetration (fig07, fig09, in pen_xxx folders)
+# # =============================================================================================
+# if "penetration_figures" in OUTPUTS:
+#     best_runs = hosting.best_placement_runs(scored)
+#     for penetration_pct in plan.penetrations_to_run:
+#         folder, label = penetration_folder(penetration_pct), penetration_text(penetration_pct)
+#         best = best_runs[best_runs["penetration_pct"].isna() if penetration_pct is None
+#                          else best_runs["penetration_pct"].eq(penetration_pct)]
+#         if len(best) and (penetration_pct is None or penetration_pct > 0):
+#             best = best.iloc[0]
+#             run = int(best["random_run"])
+#             fleet = sc.plan_pv_fleet(plan, customers, pv_profile, penetration_pct, run)
+#             phases = info.load_phases
+#             if RANDOMIZE_PHASE_CONNECTION and info.tap_points:
+#                 phases = sc.assign_phase_connections(info.tap_points, info.load_phases,
+#                                                      plan.run_seeds(run)["phase_connection"])[1]
+#             title = (f"PV placement, {label}: best of {N_RUNS_PER_PENETRATION} runs (run {run}, "
+#                      f"{mode_labels[best['pv_mode']]}, violation score {best['violation_score']:g} over the week)")
+#             plots.save_figure(plots.plot_der_map(engine, sc.Scenario(window, {}, fleet), customer_phases=phases, title=title,
+#                                                  labels=False if big_network else "short"),
+#                               folder / "fig07_pv_placement_best_run.png")
+#             if "network_map_html" in OUTPUTS:
+#                 interactive.save_network_html(interactive.network_figure(info, coords, title, der=fleet, customer_phases=phases),
+#                                               folder / "pv_placement_best_run.html")
+#         if penetration_pct == plan.penetrations_to_run[0]:
+#             print("fig08 skipped (PV modes by PV day rank): not applicable -- a single simulated week has one rank")
+#         for offset, (rank, day_name) in enumerate(day_names.items()):
+#             keys = [k for k in time_series.keys() if k[2] == rank and (k[0] == penetration_pct or k[1] == "no_pv")]
+#             series = {k[1]: time_series.get(k) for k in sorted(keys, key=lambda k: list(PV_MODES).index(k[1]))}
+#             title = f"{window.label}, {label}, mean of {N_RUNS_PER_PENETRATION} runs"
+#             plots.save_figure(plots.plot_voltage_bands({mode_labels[m]: (s["V_mean"], s["V_min"], s["V_max"])
+#                                                         for m, s in series.items()},
+#                                                        VOLTAGE_LIMITS_PU, title=f"Customer voltages, {title}"),
+#                               folder / f"fig{9 + offset:02d}_voltages_{day_name}.png")
+
+# # =============================================================================================
+# # 8. Box plots (fig15-21, in box_plots/): the spread over every day-case (runs x days)
+# # =============================================================================================
+# if "box_plots" in OUTPUTS:
+#     BOX_PLOTS = [  # (file name, column, axis label, reference line)
+#         ("fig15_noncompliant_customers", "noncompliant_customer_pct", "Non-compliant customers (% of customers)",
+#          VIOLATION_THRESHOLD if VIOLATION_THRESHOLD_UNIT == "pct_of_customers" else None),
+#         ("fig16_highest_voltage", "v_max_pu", "Highest customer voltage (pu)", VOLTAGE_LIMITS_PU[1]),
+#         ("fig17_head_transformer_loading", "max_head_transformer_utilisation_pct", "Head transformer, peak loading (%)", 100),
+#         ("fig18_distribution_transformer_loading", "max_transformer_utilisation_pct",
+#          "Distribution transformers, highest loading (%)", 100),
+#         ("fig19_mv_line_loading", "max_mv_line_utilisation_pct", "MV lines, highest loading (%)", 100),
+#         ("fig20_lv_line_loading", "max_lv_line_utilisation_pct", "LV lines, highest loading (%)", 100),
+#         ("fig21_phase_unbalance", "max_vuf_pct", "Highest phase voltage unbalance, VUF (%)", VUF_LIMIT_PCT)]
+#     box_rows = scored.assign(penetration_pct=scored["penetration_pct"].fillna(0))
+#     for file_name, column, ylabel, hline in BOX_PLOTS:
+#         if column not in box_rows or box_rows[column].isna().all():
+#             print(f"{file_name[:5]} skipped ({ylabel.split(',')[0]}): not applicable to this network")
+#             continue
+#         plots.save_figure(plots.plot_box_by_group(
+#             box_rows, column, ylabel, f"{ylabel} - every day-case ({runs_text()} per box)", group_labels=mode_labels,
+#             group_colours=mode_colours, hline=hline), box_folder / f"{file_name}.png")
+
+# print(f"\nResults ({len(table)} runs, {window.label}) and figures saved to "
+#       f"{run_folder.relative_to(project_root).as_posix() if not ANONYMISE_REPORT else 'results/tut4/<network>/'}")
 
 # =============================================================================================
-# 5. Pass share, averages over runs, hosting capacity
+# 9. NEW: one site's hosting capacity by binary search, against a one-off background PV scenario
 # =============================================================================================
-mode_labels, mode_colours = sc.PV_MODES, plots.PV_MODE_COLOURS
-scored = hosting.score_day_cases(table, max_violations, TRANSFORMER_OVERLOAD_WEIGHT, LINE_OVERLOAD_WEIGHT,
-                                 PHASE_BALANCE_WEIGHT)
-scored["noncompliant_customer_pct"] = 100 * scored["n_noncompliant_customers"] / len(info.loads)
-pass_shares = hosting.pass_share_table(scored)
-averaged = hosting.average_runs(scored, ("pv_mode", "penetration_pct", "pv_rank"))
-scored.to_csv(run_folder / "day_cases.csv", index=False)
-pass_shares.to_csv(run_folder / "pass_share_by_penetration.csv", index=False)
-averaged.to_csv(run_folder / "runs_averaged_by_day.csv", index=False)
-reports.print_summary_table(pass_shares, [
-    ("PV mode", "pv_mode", "s"), ("PV %", "penetration_pct", "d"), ("Day-cases", "n_day_cases", "d"),
-    ("Passed", "n_passed", "d"), ("Pass share (%)", "pass_share_pct", ".1f"),
-    ("V violations", "n_voltage_violation_cases", "d"), ("Transf. overload", "n_transformer_overload_cases", "d"),
-    ("Line overload", "n_line_overload_cases", "d"), ("Phase unbalance", "n_phase_violation_cases", "d"),
-    ("Mean score", "mean_violation_score", ".2f"), ("Worst score", "max_violation_score", "d")],
-    f"Day-cases passing (score <= {max_violations:g}; each overloaded transformer = {TRANSFORMER_OVERLOAD_WEIGHT}, "
-    f"each overloaded line = {LINE_OVERLOAD_WEIGHT}, each bus over its VUF limit = {PHASE_BALANCE_WEIGHT})")
-if plan.is_sweep:
-    pv_pass_shares = pass_shares[pass_shares["pv_mode"] != "no_pv"]
-    capacity = hosting.hosting_capacity_from_pass_share(pv_pass_shares, PASS_SHARE_THRESHOLD_PCT)
-    capacity.to_csv(run_folder / "hosting_capacity.csv", index=False)
-    reports.print_summary_table(capacity, [
-        ("PV mode", "pv_mode", "s"), ("Hosting capacity (%)", "hosting_capacity_pct", "d"),
-        ("Day-cases", "n_day_cases", "d"), ("Passed", "n_passed", "d"), ("Pass share (%)", "pass_share_pct", ".1f")],
-        f"Hosting capacity: at least {PASS_SHARE_THRESHOLD_PCT} % of day-cases pass at it and every lower penetration")
+# For each BACKGROUND_PV_PENETRATIONS_PCT and each BINARY_SEARCH_MODES: one fixed ("made up") PV
+# fleet is built on every customer except SITE_CUSTOMER, at that background penetration (the usual
+# random PV build, one run's seeds -- not repeated over many randomized runs). SITE_CUSTOMER then
+# gets its own PV, whose size [kVA] is bisected (hosting.bisect_hosting_capacity) between 0 kVA and
+# a size that fails. A try fails on Stage 1 (any single step with a line over LINE_OVERLOAD_PCT % of
+# its rating or a transformer over TRANSFORMER_OVERLOAD_PCT % of nameplate, anywhere in the network)
+# or Stage 2 (the week-averaged customer voltage outside VOLTAGE_LIMITS_PU, or phase voltage
+# unbalance (VUF) over its limit, both averaged over STEADY_STATE_AVERAGE_MINUTES, anywhere in the
+# network) -- hosting.compliance() checks both stages in one call.
+site_customer_matches = [c for c in customers if c.lower() == SITE_CUSTOMER.lower()]
+if not site_customer_matches:
+    raise ValueError(f"SITE_CUSTOMER {SITE_CUSTOMER!r} is not one of this network's {len(customers)} random "
+                     f"customers -- check the spelling against fixed_loads.csv or the network's load names")
+SITE_CUSTOMER = site_customer_matches[0]      # the network's own spelling (customer/load names fold to lower case)
+background_customers = [c for c in customers if c != SITE_CUSTOMER]
+site_seeds = plan.run_seeds(BACKGROUND_PV_BUILD_RUN_INDEX)
+site_profile_index = sc.assign_load_profiles(customers, load_profiles_kw.shape[0], site_seeds["load_profile"])
+site_demand = sc.build_demand(site_profile_index, load_profiles_kw, window, site_seeds["power_factor"],
+                              plan.power_factor_range)
 
-# Metrics shown against PV day rank / penetration: only those this network has. The hosting capacity
-# check covers steady-state voltage, line current limits, transformer/regulator loading and phase
-# balance (VUF) only; PV curtailment and PV power are not part of the check and are not shown here.
-ALL_METRICS = {"n_noncompliant_customers": "Non-compliant customers", "v_max_pu": "Highest customer voltage (pu)",
-               "max_head_transformer_utilisation_pct": "Head transformer, peak loading (%)",
-               "max_transformer_utilisation_pct": "Distribution transformers, highest loading (%)",
-               "max_mv_line_utilisation_pct": "MV lines, highest loading (%)",
-               "max_lv_line_utilisation_pct": "LV lines, highest loading (%)",
-               "max_vuf_pct": "Highest phase voltage unbalance, VUF (%)"}
-METRICS = {c: label for c, label in ALL_METRICS.items() if c in averaged and averaged[c].notna().any()}
-HLINES = {"v_max_pu": VOLTAGE_LIMITS_PU[1], **{c: 100 for c in METRICS if c.endswith("utilisation_pct")}}
+site_rows = []
+for background_pct in BACKGROUND_PV_PENETRATIONS_PCT:
+    background_fleet = ([] if background_pct == 0 else
+                        sc.plan_pv_fleet(plan, background_customers, pv_profile, background_pct,
+                                         BACKGROUND_PV_BUILD_RUN_INDEX))
+    for pv_mode in BINARY_SEARCH_MODES:
+        def try_kva(kva, background_fleet=background_fleet, pv_mode=pv_mode, background_pct=background_pct):
+            site_der = [] if kva <= 0 else [sc.DER("pv", SITE_CUSTOMER, kva, pv_profile)]
+            tags = {"circuit": plan.circuit_name, "site_customer": SITE_CUSTOMER, "background_pv_pct": background_pct,
+                    "pv_mode": pv_mode, "site_kva": kva, "window": window.label}
+            scenario = sc.Scenario(window, site_demand, background_fleet + site_der, tags=tags).with_pv_mode(
+                pv_mode, plan.inverter_controls)
+            sim = base.simulate(scenario)
+            return hosting.compliance(sim, VOLTAGE_LIMITS_PU, STEADY_STATE_AVERAGE_MINUTES,
+                                      LINE_OVERLOAD_PCT, TRANSFORMER_OVERLOAD_PCT, phase_limits)["compliant"]
 
+        capacity_kva, trials = hosting.bisect_hosting_capacity(
+            try_kva, BINARY_SEARCH_START_KVA, BINARY_SEARCH_MAX_KVA, BINARY_SEARCH_TOLERANCE_KVA)
+        print(f"{anon(network_name, 'circuit')}: {SITE_CUSTOMER} / {sc.PV_MODES[pv_mode]}, "
+              f"{background_pct} % background PV -> hosting capacity {capacity_kva:.1f} kVA ({len(trials)} tries)")
+        site_rows.append({"site_customer": SITE_CUSTOMER, "background_pv_pct": background_pct, "pv_mode": pv_mode,
+                          "hosting_capacity_kva": round(capacity_kva, 2), "n_tries": len(trials),
+                          "tried_kva": ", ".join(f"{k:.1f}" for k, _ in trials),
+                          "tried_passed": ", ".join("P" if p else "F" for _, p in trials)})
 
-def rows_at(frame, penetration_pct):
-    """Rows of one penetration plus the no-PV baseline (no PV is simulated once, at 0 %)."""
-    at = frame["penetration_pct"].isna() if penetration_pct is None else frame["penetration_pct"].eq(penetration_pct)
-    return frame[at | frame["pv_mode"].eq("no_pv")]
+site_table = res.to_table(site_rows)
+site_table.to_csv(run_folder / "site_hosting_capacity.csv", index=False)
+reports.print_summary_table(site_table, [
+    ("Site", "site_customer", "s"), ("Background PV (%)", "background_pv_pct", "d"), ("PV mode", "pv_mode", "s"),
+    ("Hosting capacity (kVA)", "hosting_capacity_kva", ".1f"), ("Tries", "n_tries", "d")],
+    f"{SITE_CUSTOMER}: hosting capacity by binary search (line > {LINE_OVERLOAD_PCT:g} % of rating, transformer > "
+    f"{TRANSFORMER_OVERLOAD_PCT:g} % of nameplate -- instantaneous; voltage outside {VOLTAGE_LIMITS_PU} pu or VUF "
+    f"over its limit -- {STEADY_STATE_AVERAGE_MINUTES}-minute average; bisected to {BINARY_SEARCH_TOLERANCE_KVA:g} kVA)")
+print(f"\nSite hosting capacity saved to "
+     f"{(run_folder / 'site_hosting_capacity.csv').relative_to(project_root).as_posix() if not ANONYMISE_REPORT else 'results/tut4/<network>/site_hosting_capacity.csv'}")
 
-
-def penetration_text(penetration_pct):
-    return "PV sites" if penetration_pct is None else f"{penetration_pct} % PV penetration"
-
-
-def runs_text():
-    return f"{N_RUNS_PER_PENETRATION} runs x 1 week ({window.label})"
-
-
-# =============================================================================================
-# 6. Study figures (fig01, fig03-06, in the run folder)
-# =============================================================================================
-if "network_map_html" in OUTPUTS:
-    interactive.save_network_html(interactive.network_figure(info, coords, title=f"{network_name} network"),
-                                  run_folder / "network_map.html")
 if "study_figures" in OUTPUTS:
-    plots.save_figure(plots.plot_network_map(engine, title=f"{network_name} network",
-                                             labels=False if big_network else "short"), run_folder / "fig01_network_map.png")
-    print("fig02 skipped (PV day ranking): not applicable -- one continuous week is simulated, not ranked days")
-    if plan.is_sweep:
-        for number, (rank, day_name) in zip((3, 4), day_names.items()):
-            plots.save_figure(plots.plot_metrics_vs_x(
-                averaged[averaged["pv_rank"].eq(rank) & averaged["pv_mode"].ne("no_pv")], "penetration_pct", METRICS,
-                "pv_mode", f"PV modes by penetration, {day_name.replace('_', ' ')} (rank {rank}), "
-                           f"mean of {N_RUNS_PER_PENETRATION} runs", mode_labels,
-                xlabel="PV penetration (% of customers)", hlines=HLINES, group_colours=mode_colours),
-                run_folder / f"fig{number:02d}_modes_by_penetration_{day_name}.png")
-        notes = [f"{int(r['n_passed'])} of {int(r['n_day_cases'])} day-cases passed ({r['pass_share_pct']:.1f} %)"
-                 if r["hosting_capacity_pct"] == r["hosting_capacity_pct"] else "lowest penetration failed"
-                 for r in capacity.to_dict("records")]
-        plots.save_figure(plots.plot_bars(
-            [mode_labels[m] for m in capacity["pv_mode"]], list(capacity["hosting_capacity_pct"]),
-            "Hosting capacity (% of customers)", "PV hosting capacity per PV mode", missing_text="fails at lowest %",
-            colours=[mode_colours[m] for m in capacity["pv_mode"]], notes=notes,
-            footnote=f"Day-case passes: violation score <= {max_violations:g} (each overloaded transformer = "
-                     f"{TRANSFORMER_OVERLOAD_WEIGHT}, line = {LINE_OVERLOAD_WEIGHT}, unbalanced bus = "
-                     f"{PHASE_BALANCE_WEIGHT}); hosting capacity needs >= "
-                     f"{PASS_SHARE_THRESHOLD_PCT} % of day-cases passing ({runs_text()} per penetration)."),
-            run_folder / "fig05_hosting_capacity.png")
-        plots.save_figure(plots.plot_metrics_vs_x(
-            pv_pass_shares, "penetration_pct",
-            {"pass_share_pct": "Day-cases passing (%)", "voltage_violation_case_pct": "Day-cases with voltage violations (%)",
-             "transformer_overload_case_pct": "Day-cases with a transformer overload (%)",
-             "line_overload_case_pct": "Day-cases with a line overload (%)"}, "pv_mode",
-            f"Day-cases by penetration ({runs_text()} each)", mode_labels, xlabel="PV penetration (% of customers)",
-            hlines={"pass_share_pct": PASS_SHARE_THRESHOLD_PCT}, group_colours=mode_colours),
-            run_folder / "fig06_pass_share_by_penetration.png")
-
-# =============================================================================================
-# 7. Figures for each penetration (fig07, fig09, in pen_xxx folders)
-# =============================================================================================
-if "penetration_figures" in OUTPUTS:
-    best_runs = hosting.best_placement_runs(scored)
-    for penetration_pct in plan.penetrations_to_run:
-        folder, label = penetration_folder(penetration_pct), penetration_text(penetration_pct)
-        best = best_runs[best_runs["penetration_pct"].isna() if penetration_pct is None
-                         else best_runs["penetration_pct"].eq(penetration_pct)]
-        if len(best) and (penetration_pct is None or penetration_pct > 0):
-            best = best.iloc[0]
-            run = int(best["random_run"])
-            fleet = sc.plan_pv_fleet(plan, customers, pv_profile, penetration_pct, run)
-            phases = info.load_phases
-            if RANDOMIZE_PHASE_CONNECTION and info.tap_points:
-                phases = sc.assign_phase_connections(info.tap_points, info.load_phases,
-                                                     plan.run_seeds(run)["phase_connection"])[1]
-            title = (f"PV placement, {label}: best of {N_RUNS_PER_PENETRATION} runs (run {run}, "
-                     f"{mode_labels[best['pv_mode']]}, violation score {best['violation_score']:g} over the week)")
-            plots.save_figure(plots.plot_der_map(engine, sc.Scenario(window, {}, fleet), customer_phases=phases, title=title,
-                                                 labels=False if big_network else "short"),
-                              folder / "fig07_pv_placement_best_run.png")
-            if "network_map_html" in OUTPUTS:
-                interactive.save_network_html(interactive.network_figure(info, coords, title, der=fleet, customer_phases=phases),
-                                              folder / "pv_placement_best_run.html")
-        if penetration_pct == plan.penetrations_to_run[0]:
-            print("fig08 skipped (PV modes by PV day rank): not applicable -- a single simulated week has one rank")
-        for offset, (rank, day_name) in enumerate(day_names.items()):
-            keys = [k for k in time_series.keys() if k[2] == rank and (k[0] == penetration_pct or k[1] == "no_pv")]
-            series = {k[1]: time_series.get(k) for k in sorted(keys, key=lambda k: list(PV_MODES).index(k[1]))}
-            title = f"{window.label}, {label}, mean of {N_RUNS_PER_PENETRATION} runs"
-            plots.save_figure(plots.plot_voltage_bands({mode_labels[m]: (s["V_mean"], s["V_min"], s["V_max"])
-                                                        for m, s in series.items()},
-                                                       VOLTAGE_LIMITS_PU, title=f"Customer voltages, {title}"),
-                              folder / f"fig{9 + offset:02d}_voltages_{day_name}.png")
-
-# =============================================================================================
-# 8. Box plots (fig15-21, in box_plots/): the spread over every day-case (runs x days)
-# =============================================================================================
-if "box_plots" in OUTPUTS:
-    BOX_PLOTS = [  # (file name, column, axis label, reference line)
-        ("fig15_noncompliant_customers", "noncompliant_customer_pct", "Non-compliant customers (% of customers)",
-         VIOLATION_THRESHOLD if VIOLATION_THRESHOLD_UNIT == "pct_of_customers" else None),
-        ("fig16_highest_voltage", "v_max_pu", "Highest customer voltage (pu)", VOLTAGE_LIMITS_PU[1]),
-        ("fig17_head_transformer_loading", "max_head_transformer_utilisation_pct", "Head transformer, peak loading (%)", 100),
-        ("fig18_distribution_transformer_loading", "max_transformer_utilisation_pct",
-         "Distribution transformers, highest loading (%)", 100),
-        ("fig19_mv_line_loading", "max_mv_line_utilisation_pct", "MV lines, highest loading (%)", 100),
-        ("fig20_lv_line_loading", "max_lv_line_utilisation_pct", "LV lines, highest loading (%)", 100),
-        ("fig21_phase_unbalance", "max_vuf_pct", "Highest phase voltage unbalance, VUF (%)", VUF_LIMIT_PCT)]
-    box_rows = scored.assign(penetration_pct=scored["penetration_pct"].fillna(0))
-    for file_name, column, ylabel, hline in BOX_PLOTS:
-        if column not in box_rows or box_rows[column].isna().all():
-            print(f"{file_name[:5]} skipped ({ylabel.split(',')[0]}): not applicable to this network")
-            continue
-        plots.save_figure(plots.plot_box_by_group(
-            box_rows, column, ylabel, f"{ylabel} - every day-case ({runs_text()} per box)", group_labels=mode_labels,
-            group_colours=mode_colours, hline=hline), box_folder / f"{file_name}.png")
-
-print(f"\nResults ({len(table)} runs, {window.label}) and figures saved to "
-      f"{run_folder.relative_to(project_root).as_posix() if not ANONYMISE_REPORT else 'results/tut4/<network>/'}")
+    plots.save_figure(plots.plot_metrics_vs_x(
+        site_table.assign(background_pv_pct=site_table["background_pv_pct"].astype(float)),
+        "background_pv_pct", {"hosting_capacity_kva": f"{SITE_CUSTOMER} hosting capacity (kVA)"}, "pv_mode",
+        f"{SITE_CUSTOMER}: hosting capacity vs. background PV penetration elsewhere", sc.PV_MODES,
+        xlabel="background PV penetration elsewhere (% of other customers)", group_colours=plots.PV_MODE_COLOURS),
+        run_folder / "fig22_site_hosting_capacity.png")

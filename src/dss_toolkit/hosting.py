@@ -293,14 +293,19 @@ def window_average(values, step_minutes, window_minutes):
     return np.apply_along_axis(lambda row: np.convolve(row, kernel, mode="valid"), -1, values)
 
 
-def compliance(sim, voltage_limits, voltage_average_minutes=10, line_limit_pct=80, transformer_limit_pct=100):
+def compliance(sim, voltage_limits, voltage_average_minutes=10, line_limit_pct=80, transformer_limit_pct=100,
+              vuf_limits_pct=None):
     """Does a simulation meet the planning limits? Report section 4.1: customer voltage within
     'voltage_limits' [pu] on 'voltage_average_minutes' averages (lowest phase against the lower
     limit, highest phase against the upper), every rated line below 'line_limit_pct' % of its
     ampacity and every transformer below 'transformer_limit_pct' % of nameplate (regulators are not
     judged on loading). A power flow that did not converge, or that gives impossible values (not
-    finite, or a voltage above INVALID_VOLTAGE_PU), counts as non-compliant. The sim needs
-    monitored assets (simulate(..., assets=...)). Voltage unbalance is not checked yet.
+    finite, or a voltage above INVALID_VOLTAGE_PU), counts as non-compliant.
+    vuf_limits_pct: {bus: limit_pct} (phase_balance_limits()) to also judge voltage unbalance (VUF)
+    on the same voltage_average_minutes rolling average, at every monitored bus against its own
+    limit; None (default) skips the VUF check, as before. The sim needs monitored assets
+    (simulate(..., assets=...)), and monitored phase balance (StudySetup.phase_unbalance_limits_pct)
+    for the VUF check.
     Returns a dict: compliant, the counts of each violation, the extreme values, and 'violation'
     = one graded number (0 when compliant) that tells an optimizer how far a plan is from passing."""
     step = sim["scenario"].window.step_minutes
@@ -320,19 +325,27 @@ def compliance(sim, voltage_limits, voltage_average_minutes=10, line_limit_pct=8
     v_min, v_max = float(v_low.min()), float(v_high.max())
     line_max = float(line_pct.max()) if len(line_pct) else 0.0
     tx_max = float(tx_pct.max()) if len(tx_pct) else 0.0
+    n_unbalanced, vuf_max = 0, 0.0
+    if vuf_limits_pct and "vuf_pct" in sim and len(sim.get("vuf_buses", [])):
+        vuf = window_average(np.asarray(sim["vuf_pct"], dtype=float).T, step, minutes).T
+        worst = np.nanmax(vuf, axis=0)
+        bus_limits = np.array([vuf_limits_pct.get(b, np.inf) for b in sim["vuf_buses"]])
+        n_unbalanced = int((np.nan_to_num(worst, nan=-np.inf) > bus_limits).sum())
+        vuf_max = float(np.nanmax(worst)) if len(worst) else 0.0
     # a solution with impossible values (not finite, or above INVALID_VOLTAGE_PU) is not a real solution
     valid = np.isfinite([v_min, v_max, line_max, tx_max]).all() and v_max < INVALID_VOLTAGE_PU
     converged = bool(sim["converged"]) and bool(valid)
     if not valid:
         v_max, line_max, tx_max = (min(x, INVALID_VOLTAGE_PU) if np.isfinite(x) else INVALID_VOLTAGE_PU
                                    for x in (v_max, line_max, tx_max))
-    violation = (len(under | over) + n_lines + n_tx + (0 if converged else 10)
+    violation = (len(under | over) + n_lines + n_tx + n_unbalanced + (0 if converged else 10)
                  + 100 * (max(0.0, v_max - high) + max(0.0, low - v_min))
                  + max(0.0, line_max - line_limit_pct) / 10 + max(0.0, tx_max - transformer_limit_pct) / 10)
-    return {"compliant": converged and not under and not over and n_lines == 0 and n_tx == 0,
+    return {"compliant": converged and not under and not over and n_lines == 0 and n_tx == 0 and n_unbalanced == 0,
             "n_noncompliant_customers": len(under | over), "n_undervoltage_customers": len(under),
             "n_overvoltage_customers": len(over), "n_overloaded_lines": n_lines,
-            "n_overloaded_transformers": n_tx, "v_min_pu": v_min, "v_max_pu": v_max,
+            "n_overloaded_transformers": n_tx, "n_unbalanced_buses": n_unbalanced, "max_vuf_pct": vuf_max,
+            "v_min_pu": v_min, "v_max_pu": v_max,
             "max_line_loading_pct": line_max, "max_transformer_loading_pct": tx_max,
             "converged": converged, "violation": float(violation)}
 
@@ -456,6 +469,40 @@ def worst_case_pv_profile(engine, setup, scenario, candidates, reuse_circuit=Fal
     voltage when swapped into 'scenario', and the highest voltage of each candidate."""
     v_max = [simulate(engine, setup, scenario.with_pv_profile(c), reuse_circuit)["V"].max() for c in candidates]
     return int(np.argmax(v_max)), v_max
+
+
+def bisect_hosting_capacity(try_kva, start_high_kva=10.0, max_high_kva=1000.0, tolerance_kva=1.0):
+    """Binary search the largest PV size [kVA] at one site that still passes 'try_kva(kva) -> bool'
+    (True = compliant, e.g. hosting.compliance(...)["compliant"]). Assumes failure is monotonic: once
+    a size fails, every larger size also fails (true of thermal and steady-state voltage/VUF limits).
+    0 kVA is tried first (a background-only check); if that already fails, returns (0.0, trials)
+    without searching further. Otherwise doubles 'start_high_kva' until a failing size turns up or
+    'max_high_kva' is reached (then that ceiling is returned as the capacity, with its own trial
+    marked passed, so the caller can tell the search never found a failure), then bisects between the
+    last passing and first failing size until the gap is under 'tolerance_kva'.
+    Returns (hosting_capacity_kva, trials): trials is [(kva, passed)] in the order tried."""
+    trials = [(0.0, try_kva(0.0))]
+    if not trials[0][1]:
+        return 0.0, trials
+    low, high = 0.0, start_high_kva
+    passed = try_kva(high)
+    trials.append((high, passed))
+    while passed and high < max_high_kva:
+        low = high
+        high = min(high * 2, max_high_kva)
+        passed = try_kva(high)
+        trials.append((high, passed))
+    if passed:        # never failed, even at the ceiling
+        return high, trials
+    while high - low > tolerance_kva:
+        mid = (low + high) / 2
+        ok = try_kva(mid)
+        trials.append((mid, ok))
+        if ok:
+            low = mid
+        else:
+            high = mid
+    return low, trials
 
 
 def hosting_capacity(table, max_utilisation_pct=100, passed_column=None):
