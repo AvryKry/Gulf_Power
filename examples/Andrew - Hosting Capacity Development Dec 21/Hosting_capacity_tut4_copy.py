@@ -61,7 +61,7 @@ from dss_toolkit import (basecircuit, engine as eng, hosting, interactive, netwo
 # =============================================================================================
 # ---- 1. Network: a folder and a master file (.dss or .txt), nothing else ----------------------
 DATA_FOLDER = "tut_3_data"                                   # folder name, path from the repo root, or full path
-MASTER_FILE_NAME = "Master.txt"
+MASTER_FILE_NAME = "LVcircuit-master.txt"
 VOLTAGE_BASES_KV = (22.0, 0.4)                               # line-to-line; None = set by the data (SetkVBase lines)
 BUS_COORDINATES_FILE_NAME = None      # 'bus, x, y' list or SetBusXY file; None = generated
 PROFILE_FOLDER = None                                        # folder of the .npy profiles (None = DATA_FOLDER)
