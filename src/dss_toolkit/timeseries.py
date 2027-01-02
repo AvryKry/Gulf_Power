@@ -255,3 +255,43 @@ def record_der(elements):
             out[:, i] = -p.sum(), -q.sum()
         return out
     return record
+
+
+_SEQ_A = np.exp(2j * np.pi / 3)   # 120-degree rotation, for positive/negative sequence voltages
+
+
+def phase_unbalance_node_index(engine, buses):
+    """Position of nodes '<bus>.1', '.2', '.3' of every bus in AllNodeNames (-1 when a node is
+    missing), for record_phase_unbalance(). Built once from one bulk read (AllNodeNames), not one
+    engine call per bus, so it stays fast on a network with thousands of three-phase buses."""
+    nodes = {n.lower(): i for i, n in enumerate(engine.ActiveCircuit.AllNodeNames)}
+    return np.array([[nodes.get(f"{bus.lower()}.{p}", -1) for p in (1, 2, 3)] for bus in buses], dtype=int)
+
+
+def phase_unbalance_from_volts(volts, index):
+    """VUF [%] of every bus of 'index' (phase_unbalance_node_index()) from one step's AllBusVolts:
+    |negative sequence| / |positive sequence| of its three phase voltages, vectorised (no per-bus
+    engine call). NaN for a bus missing a phase at this step (e.g. de-energized). Shared by
+    record_phase_unbalance() and basecircuit.BaseCircuit (which keeps its own per-step loop)."""
+    valid = (index >= 0).all(axis=1)
+    safe_index = np.where(index >= 0, index, 0)
+    phasors = np.asarray(volts, dtype=float)
+    phasors = phasors[0::2] + 1j * phasors[1::2]
+    va, vb, vc = (phasors[safe_index[:, k]] for k in range(3))
+    v1 = (va + _SEQ_A * vb + _SEQ_A ** 2 * vc) / 3
+    v2 = (va + _SEQ_A ** 2 * vb + _SEQ_A * vc) / 3
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vuf = 100 * np.abs(v2) / np.abs(v1)
+    return np.where(valid & (np.abs(v1) > 0), vuf, np.nan)
+
+
+def record_phase_unbalance(engine, buses):
+    """Recorder: voltage unbalance factor [%] (phase_unbalance_from_volts) of every bus in 'buses'
+    (e.g. network.three_phase_buses(engine)), as an array of shape (n_buses,). Vectorised from one
+    bulk read (AllBusVolts) per step -- no per-bus engine call in the step loop, so it stays fast on
+    a network with thousands of three-phase buses."""
+    index = phase_unbalance_node_index(engine, buses)
+
+    def record(engine):
+        return phase_unbalance_from_volts(engine.ActiveCircuit.AllBusVolts, index)
+    return record

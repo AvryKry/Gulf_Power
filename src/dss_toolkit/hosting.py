@@ -2,8 +2,9 @@
 
 Randomized studies: each penetration is repeated over many randomized runs. Every day of every run
 is a day-case; score_day_cases() counts its violations (non-compliant customers, plus a weight for a
-transformer overload), pass_share_table() gives the share of day-cases that pass, and
-hosting_capacity_from_pass_share() declares the hosting capacity from a pass-share threshold.
+transformer overload, a line overload or a phase balance violation), pass_share_table() gives the
+share of day-cases that pass, and hosting_capacity_from_pass_share() declares the hosting capacity
+from a pass-share threshold.
 
 StudySetup = the network and how it is judged (circuit, voltage bases, limits, transformer).
 Scenario   = what is simulated (demand, DER, inverter control, time window), see scenario.py.
@@ -18,6 +19,7 @@ Result columns (one row per simulation, from summarise()):
     transformer_overloaded     peak |S| above the transformer rating
     transformer_min_p_kw       lowest active power (negative = reverse flow)
     v_max_phase_a_pu ... _c_pu, v_max_phase_spread_pu   per phase (when StudySetup.customer_phases is set)
+    max_vuf_pct / n_unbalanced_buses   phase balance (when StudySetup.phase_unbalance_limits_pct is set)
     pv_available_kwh / pv_delivered_kwh / pv_curtailed_kwh / pv_curtailed_pct
     pv_reactive_kvarh          reactive energy out of the PV (negative = absorbed, e.g. volt-var)
 
@@ -46,6 +48,9 @@ class StudySetup:
     bus_coordinates: object = None   # coordinates file, {bus: (x, y)}, or a list of them (None = none)
     customer_phases: dict = None     # {load: "A"/"B"/"C"} (network.customer_phases) for per-phase results
     extra_commands: tuple = ()       # commands run after compiling, before the voltage bases (e.g. upgrades.network_commands)
+    phase_unbalance_limits_pct: dict = None   # {bus: VUF limit %} to monitor for phase balance (see
+                                               # phase_balance_limits()); None / {} = not checked (e.g. a
+                                               # network with no three-phase bus)
 
 
 # --- The circuit ---------------------------------------------------------------------------------
@@ -76,6 +81,37 @@ def transformer_taps(engine):
             tr.Wdg = w
             taps[name].append(tr.Tap)
     return taps
+
+
+def phase_balance_buses(engine, buses, min_vpu=0.1):
+    """'buses' (e.g. network.three_phase_buses(engine)) that are genuinely three-phase in the
+    circuit's current solve: all of .1/.2/.3 carry at least min_vpu [pu] voltage. network.
+    three_phase_buses() only checks that a bus has three declared nodes; some networks use a bus
+    with a non-physical third node for a split-phase (2-wire) service, which carries almost no
+    voltage. Such a bus has two live phases plus a near-zero one, which the symmetrical-component
+    VUF formula reads as close to 100% unbalance -- true by the formula, but not a real phase
+    balance problem, so it is excluded here before phase_balance_limits() rather than reported as
+    a violation on every run. Call once, on a solved base-case circuit (e.g. right after
+    eng.build_circuit() + the first eng.solve())."""
+    names = {n.lower(): i for i, n in enumerate(engine.ActiveCircuit.AllNodeNames)}
+    vmag = np.asarray(engine.ActiveCircuit.AllBusVmagPu, dtype=float)
+    kept = []
+    for b in buses:
+        idx = [names.get(f"{b.lower()}.{p}") for p in (1, 2, 3)]
+        if all(i is not None and vmag[i] >= min_vpu for i in idx):
+            kept.append(b)
+    return kept
+
+
+def phase_balance_limits(buses, tree_depth_km, near_limit_pct, far_limit_pct, far_distance_km):
+    """{bus: VUF limit [%]} for every bus in 'buses' (e.g. network.three_phase_buses(engine)):
+    'far_limit_pct' for a bus more than 'far_distance_km' from its nearest source
+    (NetworkInfo.tree_depth_km), 'near_limit_pct' otherwise (including a bus with no known
+    distance, e.g. one an island does not reach). {} (not {bus: ...} for every bus) when 'buses'
+    is empty, so StudySetup.phase_unbalance_limits_pct can be set from this directly: a falsy
+    result turns the phase balance check off for a network with no three-phase bus."""
+    return {b: (far_limit_pct if tree_depth_km.get(b.lower(), 0.0) > far_distance_km else near_limit_pct)
+            for b in buses}
 
 
 def restore_transformer_taps(engine, taps):
@@ -145,6 +181,9 @@ def simulate(engine, setup, scenario, reuse_circuit=False, assets=None, steps=No
     if assets is not None:
         positions = extract.asset_positions(engine, assets)
         recorders["assets"] = ts.record_asset_loading(positions)
+    phase_buses = list(getattr(setup, "phase_unbalance_limits_pct", None) or {})
+    if phase_buses:
+        recorders["vuf"] = ts.record_phase_unbalance(engine, phase_buses)
     records, converged = ts.run_daily(engine, w.n_steps, w.step_minutes, recorders, steps=steps)
     n = w.n_steps if steps is None else len(steps)
     engine.ActiveCircuit.Transformers.Name = transformer
@@ -163,6 +202,10 @@ def simulate(engine, setup, scenario, reuse_circuit=False, assets=None, steps=No
     if positions is not None:
         sim["assets"] = positions[0]
         sim["asset_pct_max"] = records["assets"].max(axis=0) if len(positions[0]) else np.zeros(0)
+    if phase_buses:
+        sim["vuf_pct"] = records["vuf"]
+        sim["vuf_buses"] = phase_buses
+        sim["vuf_limits_pct"] = np.array([setup.phase_unbalance_limits_pct[b] for b in phase_buses])
     return sim
 
 
@@ -223,6 +266,18 @@ def asset_summary(sim, line_limit_pct=100, transformer_limit_pct=100):
     return out
 
 
+def phase_balance_summary(sim):
+    """Phase balance columns of a simulation that monitored it (StudySetup.phase_unbalance_limits_pct,
+    see phase_balance_limits()): max_vuf_pct (highest voltage unbalance factor of any monitored bus,
+    any step) and n_unbalanced_buses (buses whose own limit, vuf_limits_pct, is exceeded at their
+    worst step). {} when phase balance was not monitored, or the network has no three-phase bus."""
+    if "vuf_pct" not in sim or not len(sim["vuf_buses"]):
+        return {}
+    worst = np.nanmax(np.asarray(sim["vuf_pct"], dtype=float), axis=0)   # worst case per bus over the day
+    over = np.nan_to_num(worst, nan=-np.inf) > np.asarray(sim["vuf_limits_pct"], dtype=float)
+    return {"max_vuf_pct": float(np.nanmax(worst)), "n_unbalanced_buses": int(over.sum())}
+
+
 INVALID_VOLTAGE_PU = 2.0      # compliance(): a customer voltage above this means the power flow result is not valid
 
 
@@ -238,14 +293,19 @@ def window_average(values, step_minutes, window_minutes):
     return np.apply_along_axis(lambda row: np.convolve(row, kernel, mode="valid"), -1, values)
 
 
-def compliance(sim, voltage_limits, voltage_average_minutes=10, line_limit_pct=80, transformer_limit_pct=100):
+def compliance(sim, voltage_limits, voltage_average_minutes=10, line_limit_pct=80, transformer_limit_pct=100,
+              vuf_limits_pct=None):
     """Does a simulation meet the planning limits? Report section 4.1: customer voltage within
     'voltage_limits' [pu] on 'voltage_average_minutes' averages (lowest phase against the lower
     limit, highest phase against the upper), every rated line below 'line_limit_pct' % of its
     ampacity and every transformer below 'transformer_limit_pct' % of nameplate (regulators are not
     judged on loading). A power flow that did not converge, or that gives impossible values (not
-    finite, or a voltage above INVALID_VOLTAGE_PU), counts as non-compliant. The sim needs
-    monitored assets (simulate(..., assets=...)). Voltage unbalance is not checked yet.
+    finite, or a voltage above INVALID_VOLTAGE_PU), counts as non-compliant.
+    vuf_limits_pct: {bus: limit_pct} (phase_balance_limits()) to also judge voltage unbalance (VUF)
+    on the same voltage_average_minutes rolling average, at every monitored bus against its own
+    limit; None (default) skips the VUF check, as before. The sim needs monitored assets
+    (simulate(..., assets=...)), and monitored phase balance (StudySetup.phase_unbalance_limits_pct)
+    for the VUF check.
     Returns a dict: compliant, the counts of each violation, the extreme values, and 'violation'
     = one graded number (0 when compliant) that tells an optimizer how far a plan is from passing."""
     step = sim["scenario"].window.step_minutes
@@ -265,19 +325,27 @@ def compliance(sim, voltage_limits, voltage_average_minutes=10, line_limit_pct=8
     v_min, v_max = float(v_low.min()), float(v_high.max())
     line_max = float(line_pct.max()) if len(line_pct) else 0.0
     tx_max = float(tx_pct.max()) if len(tx_pct) else 0.0
+    n_unbalanced, vuf_max = 0, 0.0
+    if vuf_limits_pct and "vuf_pct" in sim and len(sim.get("vuf_buses", [])):
+        vuf = window_average(np.asarray(sim["vuf_pct"], dtype=float).T, step, minutes).T
+        worst = np.nanmax(vuf, axis=0)
+        bus_limits = np.array([vuf_limits_pct.get(b, np.inf) for b in sim["vuf_buses"]])
+        n_unbalanced = int((np.nan_to_num(worst, nan=-np.inf) > bus_limits).sum())
+        vuf_max = float(np.nanmax(worst)) if len(worst) else 0.0
     # a solution with impossible values (not finite, or above INVALID_VOLTAGE_PU) is not a real solution
     valid = np.isfinite([v_min, v_max, line_max, tx_max]).all() and v_max < INVALID_VOLTAGE_PU
     converged = bool(sim["converged"]) and bool(valid)
     if not valid:
         v_max, line_max, tx_max = (min(x, INVALID_VOLTAGE_PU) if np.isfinite(x) else INVALID_VOLTAGE_PU
                                    for x in (v_max, line_max, tx_max))
-    violation = (len(under | over) + n_lines + n_tx + (0 if converged else 10)
+    violation = (len(under | over) + n_lines + n_tx + n_unbalanced + (0 if converged else 10)
                  + 100 * (max(0.0, v_max - high) + max(0.0, low - v_min))
                  + max(0.0, line_max - line_limit_pct) / 10 + max(0.0, tx_max - transformer_limit_pct) / 10)
-    return {"compliant": converged and not under and not over and n_lines == 0 and n_tx == 0,
+    return {"compliant": converged and not under and not over and n_lines == 0 and n_tx == 0 and n_unbalanced == 0,
             "n_noncompliant_customers": len(under | over), "n_undervoltage_customers": len(under),
             "n_overvoltage_customers": len(over), "n_overloaded_lines": n_lines,
-            "n_overloaded_transformers": n_tx, "v_min_pu": v_min, "v_max_pu": v_max,
+            "n_overloaded_transformers": n_tx, "n_unbalanced_buses": n_unbalanced, "max_vuf_pct": vuf_max,
+            "v_min_pu": v_min, "v_max_pu": v_max,
             "max_line_loading_pct": line_max, "max_transformer_loading_pct": tx_max,
             "converged": converged, "violation": float(violation)}
 
@@ -292,25 +360,38 @@ def energy_summary(sim):
             "losses_kwh": losses}
 
 
-def summarise(sim, limits, customer_phases=None):
+def summarise(sim, limits, customer_phases=None, steady_state_average_minutes=None):
     """One results row: the scenario's tags + the key numbers of the simulation (see the module
     docstring for the columns). With 'customer_phases' the row also gives the highest voltage on
-    each phase and their spread."""
-    bad = noncompliant_customers(sim["V"], sim["loads"], limits)
+    each phase and their spread. 'steady_state_average_minutes' (e.g. 10, the BC Hydro ES55 / ANSI
+    C84.1 "steady state" convention): customer voltage and phase balance (VUF) are judged on a
+    rolling average of this many minutes instead of the instantaneous per-step reading (window_average
+    -- a no-op while the scenario's step is already this long or longer, e.g. today's 30-minute
+    profiles). Transformer, line and regulator loading (asset_summary) always use the instantaneous
+    (one-time) peak: a single over-limit step is enough to flag them, averaging would hide it."""
+    steady_v = sim["V"]
+    vuf_sim = sim
+    if steady_state_average_minutes:
+        step_minutes = sim["scenario"].window.step_minutes
+        steady_v = window_average(sim["V"], step_minutes, steady_state_average_minutes)
+        if "vuf_pct" in sim:   # vuf_pct is (steps, buses): average over axis 0, not window_average's last axis
+            vuf_sim = {**sim, "vuf_pct": window_average(sim["vuf_pct"].T, step_minutes, steady_state_average_minutes).T}
+    bad = noncompliant_customers(steady_v, sim["loads"], limits)
     s_total, s_phase = transformer_apparent_power(sim["tx_P"], sim["tx_Q"])
     available, delivered, curtailed, curtailed_pct, reactive = pv_energy(sim)
     tags = {k: v for k, v in sim["scenario"].tags.items() if not isinstance(v, (dict, list))}
     customer_phases = getattr(sim["scenario"], "customer_phases", None) or customer_phases
-    phases = phase_voltage_maxima(sim, customer_phases) if customer_phases else {}
+    phases = phase_voltage_maxima({**sim, "V": steady_v}, customer_phases) if customer_phases else {}
     assets = asset_summary(sim)
+    phase_balance = phase_balance_summary(vuf_sim)
     utilisation = 100 * s_total.max() / sim["transformer_kva"]
     return {**tags, "n_noncompliant_customers": len(set(bad["under"]) | set(bad["over"])),
             "n_overvoltage_customers": len(bad["over"]), "n_undervoltage_customers": len(bad["under"]),
-            "v_min_pu": sim["V"].min(), "v_max_pu": sim["V"].max(), **phases,
+            "v_min_pu": steady_v.min(), "v_max_pu": steady_v.max(), **phases,
             "transformer_peak_kva": s_total.max(), "transformer_utilisation_pct": utilisation,
             "transformer_overloaded": bool(utilisation > 100),
             "transformer_phase_utilisation_pct": 100 * s_phase.max() / (sim["transformer_kva"] / s_phase.shape[1]),
-            "transformer_min_p_kw": sim["tx_P"].sum(axis=1).min(), **assets,
+            "transformer_min_p_kw": sim["tx_P"].sum(axis=1).min(), **assets, **phase_balance,
             "pv_available_kwh": available, "pv_delivered_kwh": delivered, "pv_curtailed_kwh": curtailed,
             "pv_curtailed_pct": curtailed_pct, "pv_reactive_kvarh": reactive, "converged": sim["converged"]}
 
@@ -318,7 +399,7 @@ def summarise(sim, limits, customer_phases=None):
 # --- Many scenarios ----------------------------------------------------------------------------------
 def run_study(engine, setup, scenarios, results_file=None, simulations_folder=None, keep_simulations=False,
               reuse_circuit=False, verbose=False, on_simulation=None, n_scenarios=None, progress_every=None,
-              base_circuit=None):
+              base_circuit=None, steady_state_average_minutes=None):
     """Simulate every scenario (a list or any iterable, e.g. scenario.iter_plan_scenarios). Returns
     (DataFrame with one row per scenario, list of simulations or None).
     results_file: CSV to append each row to as it is done, or a function row -> CSV path (e.g. one
@@ -328,14 +409,16 @@ def run_study(engine, setup, scenarios, results_file=None, simulations_folder=No
     keeping them). verbose: one line per run; progress_every=n: a progress line with the time left
     every n runs (n_scenarios = total, for an iterable without a length). base_circuit: a
     basecircuit.BaseCircuit to run the scenarios on (built once, switched per scenario, all
-    assets monitored) instead of rebuilding the circuit for every scenario."""
+    assets monitored) instead of rebuilding the circuit for every scenario. steady_state_average_minutes:
+    passed to summarise() -- judges voltage and phase balance on a rolling average instead of the
+    instantaneous reading; None (default) keeps today's instantaneous behaviour."""
     rows = []
     sims = [] if keep_simulations else None
     total = n_scenarios if n_scenarios is not None else (len(scenarios) if hasattr(scenarios, "__len__") else None)
     started = time.perf_counter()
     for i, scenario in enumerate(scenarios):
         sim = base_circuit.simulate(scenario) if base_circuit else simulate(engine, setup, scenario, reuse_circuit)
-        row = {"run": i, **summarise(sim, setup.limits, setup.customer_phases)}
+        row = {"run": i, **summarise(sim, setup.limits, setup.customer_phases, steady_state_average_minutes)}
         rows.append(row)
         if results_file:
             res.append_row(results_file(row) if callable(results_file) else results_file, row)
@@ -354,7 +437,7 @@ def run_study(engine, setup, scenarios, results_file=None, simulations_folder=No
         elif progress_every and ((i + 1) % progress_every == 0 or i + 1 == total):
             elapsed = time.perf_counter() - started
             left = f", about {format_duration(elapsed / (i + 1) * (total - i - 1))} left" if total else ""
-            print(f"  {i + 1}/{total or '?'} daily runs done in {format_duration(elapsed)}{left}", flush=True)
+            print(f"  {i + 1}/{total or '?'} runs done in {format_duration(elapsed)}{left}", flush=True)
     return res.to_table(rows), sims
 
 
@@ -386,6 +469,40 @@ def worst_case_pv_profile(engine, setup, scenario, candidates, reuse_circuit=Fal
     voltage when swapped into 'scenario', and the highest voltage of each candidate."""
     v_max = [simulate(engine, setup, scenario.with_pv_profile(c), reuse_circuit)["V"].max() for c in candidates]
     return int(np.argmax(v_max)), v_max
+
+
+def bisect_hosting_capacity(try_kva, start_high_kva=10.0, max_high_kva=1000.0, tolerance_kva=1.0):
+    """Binary search the largest PV size [kVA] at one site that still passes 'try_kva(kva) -> bool'
+    (True = compliant, e.g. hosting.compliance(...)["compliant"]). Assumes failure is monotonic: once
+    a size fails, every larger size also fails (true of thermal and steady-state voltage/VUF limits).
+    0 kVA is tried first (a background-only check); if that already fails, returns (0.0, trials)
+    without searching further. Otherwise doubles 'start_high_kva' until a failing size turns up or
+    'max_high_kva' is reached (then that ceiling is returned as the capacity, with its own trial
+    marked passed, so the caller can tell the search never found a failure), then bisects between the
+    last passing and first failing size until the gap is under 'tolerance_kva'.
+    Returns (hosting_capacity_kva, trials): trials is [(kva, passed)] in the order tried."""
+    trials = [(0.0, try_kva(0.0))]
+    if not trials[0][1]:
+        return 0.0, trials
+    low, high = 0.0, start_high_kva
+    passed = try_kva(high)
+    trials.append((high, passed))
+    while passed and high < max_high_kva:
+        low = high
+        high = min(high * 2, max_high_kva)
+        passed = try_kva(high)
+        trials.append((high, passed))
+    if passed:        # never failed, even at the ceiling
+        return high, trials
+    while high - low > tolerance_kva:
+        mid = (low + high) / 2
+        ok = try_kva(mid)
+        trials.append((mid, ok))
+        if ok:
+            low = mid
+        else:
+            high = mid
+    return low, trials
 
 
 def hosting_capacity(table, max_utilisation_pct=100, passed_column=None):
@@ -455,13 +572,16 @@ def violation_limit(threshold, unit, n_customers):
     raise ValueError(f"unit must be 'customers' or 'pct_of_customers', not {unit!r}")
 
 
-def score_day_cases(table, max_violations, transformer_overload_weight=5, line_overload_weight=5):
+def score_day_cases(table, max_violations, transformer_overload_weight=5, line_overload_weight=5,
+                    phase_balance_weight=5):
     """Add to a results table: voltage_violations (= non-compliant customers),
     transformer_violations (= transformer_overload_weight x overloaded transformers, the head
     transformer included), line_violations (= line_overload_weight x overloaded lines),
-    overload_violations (their sum), violation_score (all violations) and passes
-    (violation_score <= max_violations). Tables without all-asset columns (one monitored
-    transformer, as in Tutorial 3) count that transformer only."""
+    phase_violations (= phase_balance_weight x buses over their voltage-unbalance limit; 0 where
+    phase balance was not monitored, see hosting.phase_balance_limits), overload_violations (their
+    sum), violation_score (all violations) and passes (violation_score <= max_violations). Tables
+    without all-asset columns (one monitored transformer, as in Tutorial 3) count that transformer
+    only."""
     table = table.copy()
     table["voltage_violations"] = table["n_noncompliant_customers"]
     if "n_overloaded_transformers" in table:
@@ -472,7 +592,9 @@ def score_day_cases(table, max_violations, transformer_overload_weight=5, line_o
         overloaded_lines = 0
     table["transformer_violations"] = transformer_overload_weight * overloaded_transformers
     table["line_violations"] = line_overload_weight * overloaded_lines
-    table["overload_violations"] = table["transformer_violations"] + table["line_violations"]
+    table["phase_violations"] = (phase_balance_weight * table["n_unbalanced_buses"].fillna(0)
+                                 if "n_unbalanced_buses" in table else 0)
+    table["overload_violations"] = table["transformer_violations"] + table["line_violations"] + table["phase_violations"]
     table["violation_score"] = table["voltage_violations"] + table["overload_violations"]
     table["passes"] = table["violation_score"] <= max_violations
     return table
@@ -480,8 +602,8 @@ def score_day_cases(table, max_violations, transformer_overload_weight=5, line_o
 
 def pass_share_table(scored, group_by=("pv_mode", "penetration_pct")):
     """Per group (by default each PV mode and penetration), every day of every run counted as its own
-    day-case: n_day_cases, n_passed, pass_share_pct, day-cases with voltage violations and with a
-    transformer overload, and the mean / worst violation score."""
+    day-case: n_day_cases, n_passed, pass_share_pct, day-cases with voltage violations, a
+    transformer overload or a phase balance violation, and the mean / worst violation score."""
     grouped = scored.groupby(list(group_by), sort=False, dropna=False)
     table = grouped.agg(n_runs=("random_run", "nunique"), n_days=("pv_day", "nunique"),
                         n_day_cases=("passes", "size"), n_passed=("passes", "sum"),
@@ -489,6 +611,7 @@ def pass_share_table(scored, group_by=("pv_mode", "penetration_pct")):
                         n_overload_cases=("overload_violations", lambda v: int((v > 0).sum())),
                         n_transformer_overload_cases=("transformer_violations", lambda v: int((v > 0).sum())),
                         n_line_overload_cases=("line_violations", lambda v: int((v > 0).sum())),
+                        n_phase_violation_cases=("phase_violations", lambda v: int((v > 0).sum())),
                         mean_violation_score=("violation_score", "mean"),
                         max_violation_score=("violation_score", "max")).reset_index()
     table["n_passed"] = table["n_passed"].astype(int)
@@ -497,6 +620,7 @@ def pass_share_table(scored, group_by=("pv_mode", "penetration_pct")):
     table["overload_case_pct"] = 100 * table["n_overload_cases"] / table["n_day_cases"]
     table["transformer_overload_case_pct"] = 100 * table["n_transformer_overload_cases"] / table["n_day_cases"]
     table["line_overload_case_pct"] = 100 * table["n_line_overload_cases"] / table["n_day_cases"]
+    table["phase_violation_case_pct"] = 100 * table["n_phase_violation_cases"] / table["n_day_cases"]
     return table
 
 

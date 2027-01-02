@@ -14,8 +14,10 @@ asset loadings in one call per time step).
 
 simulate() returns the same dictionary as hosting.simulate(), plus all-asset loading:
 asset_pct_max (highest % of rating of every monitored transformer and line over the window) and
-assets (the topology.Asset of each). Load P and Q are the demand given to OpenDSS (constant-power
-loads draw exactly that between their vminpu and vmaxpu); fixed-shape loads are read back.
+assets (the topology.Asset of each), and, when StudySetup.phase_unbalance_limits_pct is set,
+vuf_pct / vuf_buses / vuf_limits_pct for hosting.phase_balance_summary(). Load P and Q are the
+demand given to OpenDSS (constant-power loads draw exactly that between their vminpu and vmaxpu);
+fixed-shape loads are read back.
 Check it against a full rebuild with verify_base_circuit() before relying on a new network.
 """
 import numpy as np
@@ -84,6 +86,10 @@ class BaseCircuit:
         self.transformer = setup.transformer or (head[0].split(".", 1)[1] if head else
                                                  net.element_names(engine.ActiveCircuit.Transformers)[0])
         self._index_load_nodes()
+        self.phase_buses = list(getattr(setup, "phase_unbalance_limits_pct", None) or {})
+        if self.phase_buses:
+            self.phase_index = ts.phase_unbalance_node_index(engine, self.phase_buses)
+            self.phase_limits = np.array([setup.phase_unbalance_limits_pct[b] for b in self.phase_buses])
 
     # --- bookkeeping -----------------------------------------------------------------------
     def _index_load_nodes(self):
@@ -214,6 +220,9 @@ class BaseCircuit:
         tx_p, tx_q, der_p, der_q = [], [], np.zeros((n, len(pv_idx))), np.zeros((n, len(pv_idx)))
         fixed_pq = np.zeros((2, len(self.fixed_load_list), n))
         asset_max = np.zeros(len(self.assets))
+        # (steps, buses), not reduced over steps here -- matching hosting.simulate's vuf_pct, so
+        # summarise() can average it over a window before judging phase balance (steady-state VUF)
+        vuf_steps = np.full((n, len(self.phase_buses)), np.nan)
         pvs = circuit.PVSystems
         converged = True
         for step in range(n):
@@ -222,6 +231,8 @@ class BaseCircuit:
             v_min[:, step] = np.minimum.reduceat(v, self.node_starts) if len(v) else v
             if len(self.assets):
                 np.maximum(asset_max, extract.asset_loading(engine, self.asset_positions), out=asset_max)
+            if self.phase_buses:
+                vuf_steps[step] = ts.phase_unbalance_from_volts(circuit.AllBusVolts, self.phase_index)
             p, q, _, _ = _transformer_flow(engine, self.transformer)
             tx_p.append(p)
             tx_q.append(q)
@@ -240,12 +251,17 @@ class BaseCircuit:
             p_all[row[load]], q_all[row[load]] = fixed_pq[0, j], fixed_pq[1, j]
         circuit.Transformers.Name = self.transformer
         available = np.array([d.available_power_kw for d in scenario.der]).T if scenario.der else np.zeros((n, 0))
-        return {"scenario": scenario, "loads": self.loads, "der": [f"PVSystem.pv_{c}" for c in pv_customers],
-                "converged": converged, "transformer": self.transformer,
-                "transformer_kva": self.setup.transformer_rating_kva or circuit.Transformers.kVA,
-                "P": p_all, "Q": q_all, "V": v_min, "tx_P": np.array(tx_p), "tx_Q": np.array(tx_q),
-                "der_P": der_p, "der_Q": der_q, "der_available_P": available,
-                "asset_pct_max": asset_max, "assets": self.assets}
+        sim = {"scenario": scenario, "loads": self.loads, "der": [f"PVSystem.pv_{c}" for c in pv_customers],
+               "converged": converged, "transformer": self.transformer,
+               "transformer_kva": self.setup.transformer_rating_kva or circuit.Transformers.kVA,
+               "P": p_all, "Q": q_all, "V": v_min, "tx_P": np.array(tx_p), "tx_Q": np.array(tx_q),
+               "der_P": der_p, "der_Q": der_q, "der_available_P": available,
+               "asset_pct_max": asset_max, "assets": self.assets}
+        if self.phase_buses:
+            sim["vuf_pct"] = vuf_steps
+            sim["vuf_buses"] = self.phase_buses
+            sim["vuf_limits_pct"] = self.phase_limits
+        return sim
 
 
 def _transformer_flow(engine, name):
